@@ -69,7 +69,8 @@ the last run show up as differences: run it right after a run, or read it as "wh
 syncforge dead-letters [-p PIPELINE] [--limit 50]
 ```
 
-Records rejected under `on_invalid: dead_letter`: run, stream, key and the reason.
+Records skipped under `on_invalid: dead_letter` (rejected by the destination) or `on_conflict: dead_letter` (the
+destination row was changed by someone else): run, stream, key and the reason.
 
 ### `drop-slot`
 

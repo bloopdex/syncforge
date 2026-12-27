@@ -17,12 +17,19 @@ options, exit codes, `--json` output fields) are the public interface.
 - Per-stream `transform:` with `filter` (rows that stop matching are deleted), `mask` (`hash`: keyed BLAKE3;
   `redact`: NULL) and `rename`, applied in every mode and by `reconcile`. Pipeline-level `mask_key_env` /
   `mask_key_file`. A changed transform stops `incremental`/`cdc` runs until `--resync`.
+- Conflict detection: per-stream `on_conflict: overwrite` (default) | `fail` | `dead_letter`. With detection,
+  the destination keeps the hash of each row SyncForge writes, in the batch's transaction, and checks later
+  changes against the current row under a lock. A row edited or deleted by someone else is never overwritten
+  silently (ADR-009). New bookkeeping table `syncforge.row_hashes` / `_syncforge_row_hashes`.
+- Benchmarks for CDC and conflict detection (`conflicts`, `cdc` scenarios).
 
 ### Changed
 - Connector contract: `Destination::apply` takes all of the pipeline's stream bindings, and `Change::stream`
   selects one, so a batch can span streams. `Source` gained `cdc_start`, `cdc_read` and `cdc_drop` (default:
   unsupported).
 - State store schema version 2 (adds `stream_columns`); older state files are migrated on open.
+- Connector contract: `Capabilities` gained `conflict_detection`; `clear_checkpoint` also forgets a stream's tracked
+  rows.
 - Library: `Engine::new` replaces building `Engine` as a struct literal; `reconcile::compare` takes the stream's
   transform.
 - In `mode: cdc`, `cursor`, `lookback_secs` and `soft_delete_column` are rejected (the log carries every change).

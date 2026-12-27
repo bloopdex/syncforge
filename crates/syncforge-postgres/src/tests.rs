@@ -31,6 +31,7 @@ fn stream(src: &str) -> StreamConfig {
         delete_missing: false,
         soft_delete_column: None,
         transform: Default::default(),
+        on_conflict: Default::default(),
     }
 }
 

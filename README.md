@@ -104,7 +104,7 @@ More examples, including incremental sync and SQLite destinations, are in [`exam
 | [Guarantees](docs/guarantees.md) | Promises, limits and recovery behavior |
 | [Connectors](docs/connectors.md) | Type mappings, privileges and per-database behavior |
 | [Security](docs/security.md) | Threat model and controls |
-| [Testing](docs/testing.md) | The test suite and the 21 failure scenarios |
+| [Testing](docs/testing.md) | The test suite and the 22 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
 | [Decisions](docs/adr) | Architecture decision records |

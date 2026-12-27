@@ -10,6 +10,7 @@
 | [006](006-run-exclusion-with-destination-native-locks.md) | One runner per pipeline, enforced by destination-native locks |
 | [007](007-v1-scope-one-way-state-sync.md) | v1 is one-way state synchronization; reconciliation is a full ordered comparison |
 | [008](008-cdc-with-peek-and-advance.md) | CDC peeks a logical replication slot and advances it only after the destination commit |
+| [009](009-conflict-detection-with-last-written-row-hashes.md) | Conflicts are detected against a hash of the last-written row, kept in the destination |
 
 Format: context (with the alternatives considered), decision, consequences. New decisions get the next number;
 superseded ones stay and are marked.

@@ -134,10 +134,24 @@ as one batch of N changes.
   GRANT SELECT, INSERT, UPDATE, DELETE ON syncforge.checkpoints TO sync_writer;
   ```
 
+  Streams with `on_conflict: fail` or `dead_letter` also need `syncforge.row_hashes`, created by the first such run
+  (`CREATE` on schema `syncforge`), or beforehand:
+
+  ```sql
+  CREATE TABLE syncforge.row_hashes (
+      pipeline text NOT NULL, scope text NOT NULL, key_hash text NOT NULL, row_hash text NOT NULL,
+      PRIMARY KEY (pipeline, scope, key_hash)
+  );
+  GRANT SELECT, INSERT, UPDATE, DELETE ON syncforge.row_hashes TO sync_writer;
+  ```
+
 - **Writes:** set-based `INSERT … ON CONFLICT (key) DO UPDATE … WHERE` *(the row's text forms differ, compared
   `COLLATE "C"`)*, and `DELETE … USING`, with the checkpoint upsert, in one transaction per batch. Rows that did
   not change are not rewritten, so `UPDATE` triggers and replication only see real changes. Comparing text forms
   means a case-only change in a `citext` column, or a reordered `json` value, is still applied.
+- **Conflict detection** (`on_conflict: fail`/`dead_letter`): before each set-based statement, the current rows of
+  its keys are read `FOR UPDATE` and checked with their stored hashes in the same transaction
+  ([ADR-009](adr/009-conflict-detection-with-last-written-row-hashes.md)).
 - **Run lock:** `pg_try_advisory_lock(1600082758, hashtext(pipeline))`, held for the session and re-taken after
   every reconnect. If it is held when re-taking it (the server may not have noticed our dropped session yet, or
   another process took it in between), the attempt is retried like a connection error; nothing is written
@@ -149,7 +163,8 @@ as one batch of N changes.
 - The database file and its tables must exist. SyncForge never creates them.
 - On open, SyncForge sets `journal_mode = WAL` (persistent: it stays set in the file), `synchronous = FULL` and
   `foreign_keys = ON`. Each batch runs in `BEGIN IMMEDIATE`, with a 30 s busy timeout.
-- Bookkeeping table: `_syncforge_checkpoints`, created on first use.
+- Bookkeeping tables: `_syncforge_checkpoints`, created on first use, and `_syncforge_row_hashes` for streams
+  with conflict detection.
 - Run lock: an OS lock on `<database>.syncforge-<pipeline>.lock` next to the database file, released when the
   process exits (including crashes).
 - Columns whose affinity would change values are refused before anything is written, e.g. a decimal into a `REAL`

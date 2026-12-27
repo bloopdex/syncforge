@@ -113,6 +113,9 @@ pub struct Capabilities {
     pub idempotent: bool,
     /// The destination itself prevents two concurrent runners (e.g. a PostgreSQL advisory lock).
     pub exclusive_lock: bool,
+    /// Streams with `on_conflict` other than `overwrite` are supported: the destination tracks the rows it writes
+    /// and calls `conflict::check` in the batch transaction (ADR-009).
+    pub conflict_detection: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -147,7 +150,8 @@ pub trait Destination: Send {
         checkpoint: &Position,
     ) -> Result<ApplyStats>;
 
-    /// Removes the stored checkpoint of `scope` (resynchronization).
+    /// Removes the stored checkpoint of `scope` (resynchronization), and for a stream scope the rows tracked for
+    /// conflict detection, so a resync adopts every row again.
     fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()>;
 
     /// Same contract as [`Source::scan`], over the destination object.

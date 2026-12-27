@@ -95,7 +95,7 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         show: usize,
     },
-    /// List records rejected under `on_invalid: dead_letter`.
+    /// List records skipped under `on_invalid: dead_letter` or `on_conflict: dead_letter`.
     DeadLetters {
         /// Pipeline name; may be omitted when the file defines only one.
         #[arg(short, long)]

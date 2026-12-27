@@ -1018,3 +1018,62 @@ pipelines:
         check(&c, "'paid', 'void'");
     }
 }
+
+/// F22: rows edited or deleted in the destination are never overwritten silently under conflict detection.
+#[test]
+fn destination_edits_are_conflicts_not_silent_overwrites() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 50);
+    let cfg = |policy: &str| {
+        env.config(&format!(
+            "version: 1
+pipelines:
+  - name: orders
+    source: {{ kind: postgres, url: \"SRC_URL\", tls: disable }}
+    destination: {{ kind: postgres, url: \"DST_URL\", tls: disable }}
+    mode: incremental
+    batch_size: 20
+    streams:
+      - {{ source: public.orders, cursor: updated_at, soft_delete_column: deleted_at, on_conflict: {policy} }}
+"
+        ))
+    };
+    let c = cfg("fail");
+    ok(&syncforge(&c, &["run"], None));
+    env.assert_equal("orders");
+    // Someone edits row 5 and deletes row 6 in the destination; the source then changes rows 5, 6 and 7.
+    env.pg.exec(
+        "dst",
+        "UPDATE orders SET status = 'hand-fixed' WHERE id = 5; DELETE FROM orders WHERE id = 6;",
+    );
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET total = total + 1, updated_at = now() WHERE id IN (5, 6, 7)",
+    );
+    let edited = env.digest("dst", "orders");
+    let o = syncforge(&c, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("conflict") && !stderr(&o).contains("hand-fixed"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(env.digest("dst", "orders"), edited, "fail: nothing overwritten");
+    // dead_letter: the conflicting rows are kept and recorded, the rest is applied.
+    let c = cfg("dead_letter");
+    let r = ok(&syncforge(&c, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["dead_lettered"], 2, "{r}");
+    let fixed = "SELECT count(*) FROM orders WHERE id = 5 AND status = 'hand-fixed'";
+    assert_eq!(env.pg.scalar_i64("dst", fixed), 1);
+    assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM orders WHERE id = 6"), 0);
+    let row7 = "SELECT total::text FROM orders WHERE id = 7";
+    assert_eq!(env.pg.scalar_text("dst", row7), env.pg.scalar_text("src", row7));
+    let dl = ok(&syncforge(&c, &["--json", "dead-letters", "-p", "orders"], None));
+    let keys: Vec<_> = dl.as_array().unwrap().iter().map(|d| d["key"].to_string()).collect();
+    assert_eq!(keys.len(), 2, "{dl}");
+    assert!(keys.contains(&"[5]".into()) && keys.contains(&"[6]".into()), "{keys:?}");
+    // --resync overwrites deliberately and starts tracking again.
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    env.assert_equal("orders");
+    ok(&syncforge(&c, &["reconcile"], None));
+}

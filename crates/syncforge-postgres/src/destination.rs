@@ -9,6 +9,7 @@ use postgres::Client;
 use serde_json::Map;
 use std::collections::HashMap;
 use syncforge_core::config::Endpoint;
+use syncforge_core::conflict::{self, Track};
 use syncforge_core::connector::{ApplyStats, Capabilities, Destination, Position, StreamBinding};
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Value, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result, failpoint, segments};
@@ -23,6 +24,15 @@ const BOOKKEEPING: &str = "CREATE SCHEMA IF NOT EXISTS syncforge;
         position jsonb NOT NULL,
         updated_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (pipeline, scope)
+    )";
+
+/// Hashes of the rows SyncForge last wrote, for streams with conflict detection (ADR-009). Created on demand.
+const ROW_HASHES: &str = "CREATE TABLE IF NOT EXISTS syncforge.row_hashes (
+        pipeline text NOT NULL,
+        scope text NOT NULL,
+        key_hash text NOT NULL,
+        row_hash text NOT NULL,
+        PRIMARY KEY (pipeline, scope, key_hash)
     )";
 
 pub struct PgDestination {
@@ -42,6 +52,8 @@ struct DestTable {
     json_native: Vec<Option<String>>,
     upsert_sql: String,
     delete_sql: String,
+    /// With conflict detection: locks and reads the current rows of a key-only payload.
+    current_sql: Option<String>,
 }
 
 impl PgDestination {
@@ -238,12 +250,60 @@ fn payload(b: &StreamBinding, json_cols: &[Option<String>], changes: &[Change], 
     serde_json::Value::Array(rows).to_string()
 }
 
+/// Locks and reads the current rows of a segment's keys and their stored hashes, and checks every change against
+/// them (ADR-009). Returns the bookkeeping to write after the segment: (keys, hashes) to set, keys to remove.
+#[allow(clippy::too_many_arguments)]
+fn check_conflicts(
+    tx: &mut postgres::Transaction<'_>,
+    pipeline: &str,
+    b: &StreamBinding,
+    seg: &[Change],
+    current_sql: &str,
+    keys: &str,
+    types: &[LogicalType],
+    ctx: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let mut current = HashMap::new();
+    for row in tx.query(current_sql, &[&keys]).map_err(|e| pg_error(e, ctx))? {
+        let values = types
+            .iter()
+            .zip(&b.schema.columns)
+            .enumerate()
+            .map(|(i, (dty, col))| value_from_text(row.get::<_, Option<String>>(i), dty)?.coerce_to(&col.ty))
+            .collect::<Result<Vec<_>>>()?;
+        let r = Record { values };
+        current.insert(r.key(&b.schema).hash_hex(), r);
+    }
+    let key_hashes: Vec<String> = seg.iter().map(|c| c.record.key(&b.schema).hash_hex()).collect();
+    let stored: HashMap<String, String> = tx
+        .query(
+            "SELECT key_hash, row_hash FROM syncforge.row_hashes WHERE pipeline = $1 AND scope = $2 AND key_hash = ANY($3)",
+            &[&pipeline, &b.scope(), &key_hashes],
+        )
+        .map_err(|e| pg_error(e, ctx))?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let (mut set_keys, mut set_hashes, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+    for (c, k) in seg.iter().zip(key_hashes) {
+        match conflict::check(b, stored.get(&k).map(String::as_str), current.get(&k), c)? {
+            Track::Set(h) => {
+                set_keys.push(k);
+                set_hashes.push(h);
+            }
+            Track::Remove => removed.push(k),
+        }
+    }
+    Ok((set_keys, set_hashes, removed))
+}
+
 impl Destination for PgDestination {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional: true,
             idempotent: true,
             exclusive_lock: true,
+            conflict_detection: true,
         }
     }
 
@@ -322,6 +382,22 @@ impl Destination for PgDestination {
                 }
             }
             let (upsert_sql, delete_sql) = statements(&info, &json_native, b);
+            let current_sql = conflict::detects(b).then(|| {
+                let tbl = &info.qualified;
+                let cols: Vec<String> = b.schema.columns.iter().map(|c| text_expr("t", &c.name)).collect();
+                let on: Vec<String> = b
+                    .schema
+                    .key_names()
+                    .iter()
+                    .map(|k| format!("t.{k} = r.{k}", k = quote_ident(k)))
+                    .collect();
+                format!(
+                    "SELECT {} FROM {tbl} t JOIN jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r ON {} \
+                     FOR UPDATE OF t",
+                    cols.join(", "),
+                    on.join(" AND ")
+                )
+            });
             self.tables.insert(
                 b.scope().to_string(),
                 DestTable {
@@ -330,8 +406,30 @@ impl Destination for PgDestination {
                     json_native,
                     upsert_sql,
                     delete_sql,
+                    current_sql,
                 },
             );
+        }
+        if bindings.iter().any(conflict::detects) {
+            self.with_client(|c, ctx| {
+                let exists: bool = c
+                    .query_one("SELECT to_regclass('syncforge.row_hashes') IS NOT NULL", &[])
+                    .map_err(|e| pg_error(e, ctx))?
+                    .get(0);
+                if exists {
+                    return Ok(());
+                }
+                c.batch_execute(ROW_HASHES).map_err(|e| {
+                    let e = pg_error(e, ctx);
+                    match e.kind {
+                        ErrorKind::Auth => e.with_hint(
+                            "conflict detection needs the bookkeeping table syncforge.row_hashes; grant CREATE on \
+                             schema syncforge once, or have an administrator create it (docs/connectors.md)",
+                        ),
+                        _ => e,
+                    }
+                })
+            })?;
         }
         Ok(())
     }
@@ -372,17 +470,49 @@ impl Destination for PgDestination {
                 Op::Upsert => (t.upsert_sql.clone(), false),
                 Op::Delete => (t.delete_sql.clone(), true),
             };
-            stmts.push((op, sql, payload(b, &t.json_native, seg, key_only)));
+            let detect = t
+                .current_sql
+                .clone()
+                .map(|q| (q, payload(b, &t.json_native, seg, true), t.types.clone()));
+            stmts.push((b, seg, op, sql, payload(b, &t.json_native, seg, key_only), detect));
         }
         let pos = checkpoint.to_json_string();
         self.with_client(|c, ctx| {
             let mut tx = c.transaction().map_err(|e| pg_error(e, ctx))?;
             let mut stats = ApplyStats::default();
-            for (op, sql, data) in &stmts {
+            for (b, seg, op, sql, data, detect) in &stmts {
+                let tracks = match detect {
+                    Some((current_sql, keys, types)) => Some(check_conflicts(
+                        &mut tx,
+                        pipeline,
+                        b,
+                        seg,
+                        current_sql,
+                        keys,
+                        types,
+                        ctx,
+                    )?),
+                    None => None,
+                };
                 let n = tx.execute(sql.as_str(), &[data]).map_err(|e| pg_error(e, ctx))?;
                 match op {
                     Op::Upsert => stats.upserted += n,
                     Op::Delete => stats.deleted += n,
+                }
+                if let Some((set_keys, set_hashes, removed)) = tracks {
+                    tx.execute(
+                        "INSERT INTO syncforge.row_hashes (pipeline, scope, key_hash, row_hash)
+                         SELECT $1, $2, k, h FROM unnest($3::text[], $4::text[]) AS u(k, h)
+                         ON CONFLICT (pipeline, scope, key_hash) DO UPDATE SET row_hash = EXCLUDED.row_hash
+                         WHERE row_hashes.row_hash <> EXCLUDED.row_hash",
+                        &[&pipeline, &b.scope(), &set_keys, &set_hashes],
+                    )
+                    .map_err(|e| pg_error(e, ctx))?;
+                    tx.execute(
+                        "DELETE FROM syncforge.row_hashes WHERE pipeline = $1 AND scope = $2 AND key_hash = ANY($3)",
+                        &[&pipeline, &b.scope(), &removed],
+                    )
+                    .map_err(|e| pg_error(e, ctx))?;
                 }
             }
             tx.execute(
@@ -398,17 +528,20 @@ impl Destination for PgDestination {
     }
 
     fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()> {
-        let r = self.with_client(|c, ctx| {
-            c.execute(
-                "DELETE FROM syncforge.checkpoints WHERE pipeline = $1 AND scope = $2",
-                &[&pipeline, &scope],
-            )
-            .map_err(|e| pg_error(e, ctx))
-        });
-        match r {
-            Err(e) if e.message.contains("42P01") || e.message.contains("3F000") => Ok(()),
-            other => other.map(|_| ()),
+        for sql in [
+            "DELETE FROM syncforge.checkpoints WHERE pipeline = $1 AND scope = $2",
+            "DELETE FROM syncforge.row_hashes WHERE pipeline = $1 AND scope = $2",
+        ] {
+            let r = self.with_client(|c, ctx| c.execute(sql, &[&pipeline, &scope]).map_err(|e| pg_error(e, ctx)));
+            match r {
+                // Tables not created yet: nothing to clear.
+                Err(e) if e.message.contains("42P01") || e.message.contains("3F000") => {}
+                other => {
+                    other?;
+                }
+            }
         }
+        Ok(())
     }
 
     fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {

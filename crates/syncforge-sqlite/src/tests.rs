@@ -38,6 +38,7 @@ fn binding(table: &str, cols: Vec<Column>) -> StreamBinding {
             delete_missing: false,
             soft_delete_column: None,
             transform: Default::default(),
+            on_conflict: Default::default(),
         },
         schema: Schema {
             columns: cols,
@@ -234,4 +235,64 @@ fn case_only_change_in_a_nocase_column_is_applied() {
         .query_row("SELECT v FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(v, "bob");
+}
+
+#[test]
+fn destination_edits_to_tracked_rows_are_conflicts() {
+    let (_d, p) = setup("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    let mut b = binding(
+        "t",
+        vec![col("id", LogicalType::Int, false), col("v", LogicalType::Text, true)],
+    );
+    b.config.on_conflict = syncforge_core::config::OnConflict::Fail;
+    let row = |id: i64, v: &str| up(vec![Value::Int(id), Value::Text(v.into())]);
+    let del = |id: i64| Change {
+        op: Op::Delete,
+        ..row(id, "")
+    };
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    d.prepare("p", std::slice::from_ref(&b)).unwrap();
+    let pos = |n: i64| Position(serde_json::json!({ "n": n }));
+    let bs = std::slice::from_ref(&b);
+    // A row that existed before SyncForge wrote it is adopted.
+    Connection::open(&p)
+        .unwrap()
+        .execute("INSERT INTO t VALUES (9, 'theirs')", [])
+        .unwrap();
+    d.apply(
+        "p",
+        "t",
+        bs,
+        &[row(1, "a"), row(2, "b"), row(3, "c"), row(9, "ours")],
+        &pos(1),
+    )
+    .unwrap();
+    // Untouched rows update; an edited row and a deleted row conflict, and the batch rolls back entirely.
+    let ext = Connection::open(&p).unwrap();
+    ext.execute_batch("UPDATE t SET v = 'edited' WHERE id = 2; DELETE FROM t WHERE id = 3;")
+        .unwrap();
+    d.apply("p", "t", bs, &[row(1, "a2")], &pos(2)).unwrap();
+    for (c, why) in [
+        (row(2, "b2"), "changed"),
+        (row(3, "c2"), "deleted"),
+        (del(2), "changed"),
+    ] {
+        let e = d.apply("p", "t", bs, &[row(1, "a3"), c], &pos(3)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Conflict);
+        assert!(
+            e.message.contains(why) && !e.message.contains("edited"),
+            "{}",
+            e.message
+        );
+    }
+    let v1: String = ext.query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(v1, "a2", "the conflicting batch rolled back");
+    assert_eq!(d.read_checkpoint("p", "t").unwrap(), Some(pos(2)));
+    // Agreeing changes are not conflicts: deleting a row deleted here, writing the value already here.
+    d.apply("p", "t", bs, &[del(3), row(2, "edited")], &pos(4)).unwrap();
+    d.apply("p", "t", bs, &[row(2, "b3")], &pos(5)).unwrap();
+    // A resync forgets the tracked rows, so the next writes adopt them.
+    ext.execute("UPDATE t SET v = 'edited again' WHERE id = 2", []).unwrap();
+    d.clear_checkpoint("p", "t").unwrap();
+    d.apply("p", "t", bs, &[row(2, "b4")], &pos(1)).unwrap();
 }

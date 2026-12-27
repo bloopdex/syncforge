@@ -149,6 +149,8 @@ struct StreamWire {
     soft_delete_column: Option<String>,
     #[serde(default)]
     transform: Option<TransformWire>,
+    #[serde(default)]
+    on_conflict: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +184,18 @@ pub enum OnInvalid {
     /// Stop the stream at the first invalid record (default: nothing is skipped without an operator decision).
     Fail,
     /// Record the invalid record in the dead-letter table with its reason and continue.
+    DeadLetter,
+}
+
+/// What a stream does when the destination row changed since SyncForge last wrote it (ADR-009).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnConflict {
+    /// The destination is a replica: write the change (no detection, no bookkeeping).
+    #[default]
+    Overwrite,
+    /// Stop the stream, leaving the destination row as it is.
+    Fail,
+    /// Leave the destination row as it is, record the conflict in the dead-letter table and continue.
     DeadLetter,
 }
 
@@ -249,6 +263,7 @@ pub struct StreamConfig {
     pub delete_missing: bool,
     pub soft_delete_column: Option<String>,
     pub transform: TransformConfig,
+    pub on_conflict: OnConflict,
 }
 
 /// Applied in this order to each source row: filter, mask, rename. Every name is a source column name.
@@ -536,6 +551,17 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 delete_missing: s.delete_missing.unwrap_or(false),
                 soft_delete_column: s.soft_delete_column,
                 transform: transform(s.transform.unwrap_or_default(), &format!("{sat}.transform"), errors),
+                on_conflict: match s.on_conflict.as_deref() {
+                    None | Some("overwrite") => OnConflict::Overwrite,
+                    Some("fail") => OnConflict::Fail,
+                    Some("dead_letter") => OnConflict::DeadLetter,
+                    Some(o) => {
+                        errors.push(format!(
+                            "{sat}.on_conflict: unknown policy '{o}' (expected overwrite, fail or dead_letter)"
+                        ));
+                        OnConflict::Overwrite
+                    }
+                },
             });
         }
         let mask_key = match (p.mask_key_env, p.mask_key_file) {

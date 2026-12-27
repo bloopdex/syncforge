@@ -70,6 +70,7 @@ Each required failure scenario, and the test that proves the behavior. All of th
 | F19 | Crash during CDC snapshot or log apply | Resumes the snapshot where it stopped, then the log from the committed position; nothing is lost, duplicated or applied out of order | `cdc_survives_crashes_in_snapshot_and_log_apply` (snapshot + 5 points), `cdc_applies_logged_changes_in_commit_order` (crash before the slot advance) |
 | F20 | Replication slot lost or ahead of the checkpoint | Refused with a state error and the `--resync` remedy; `--resync` re-snapshots | `cdc_lost_slot_is_refused_until_resync`, `cdc_applies_logged_changes_in_commit_order` |
 | F21 | Source column added between runs | `incremental`/`cdc` stop before reading; `--resync` re-copies every row with the new column | `added_source_column_is_never_half_synchronized` |
+| F22 | Destination edited by someone else | With `on_conflict: fail` the stream stops and nothing is overwritten; with `dead_letter` the edited rows are kept and recorded and the rest applies; `--resync` overwrites deliberately | `destination_edits_are_conflicts_not_silent_overwrites`, `destination_edits_to_tracked_rows_are_conflicts` (SQLite) |
 
 Other behavior with dedicated tests:
 - One runner per pipeline: `concurrent_runner_is_refused`.

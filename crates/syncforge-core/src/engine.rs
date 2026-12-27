@@ -4,7 +4,7 @@
 //! destination is transactional) → mirror the checkpoint in the state store. A crash between any two steps
 //! leaves the destination's checkpoint describing exactly the data it holds; the next run resumes from it.
 
-use crate::config::{Mode, OnInvalid, PipelineConfig, RetryPolicy};
+use crate::config::{Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy};
 use crate::connector::{ApplyStats, Destination, Position, Source, StreamBinding};
 use crate::log::Logger;
 use crate::model::{Change, Key, Op, value_from_json};
@@ -213,6 +213,14 @@ impl Engine<'_> {
                 config: sc.clone(),
                 schema,
             });
+        }
+        if !self.destination.capabilities().conflict_detection
+            && let Some(b) = bindings.iter().find(|b| crate::conflict::detects(b))
+        {
+            return Err(Error::config(format!(
+                "stream {}: this destination cannot detect conflicts; use on_conflict: overwrite",
+                b.scope()
+            )));
         }
         let (transforms, dest) = outputs(p, &bindings)?;
         self.out = Arc::new(Output {
@@ -732,9 +740,12 @@ impl Engine<'_> {
             self.destination.apply(&p.name, scope, bindings, changes, next)
         });
         match result {
-            Err(e) if e.kind == ErrorKind::InvalidRecord && p.on_invalid == OnInvalid::DeadLetter => {
+            Err(e) if isolates(p, &e, bindings, None) => {
                 if changes.len() <= 1 {
                     if let Some(c) = changes.first() {
+                        if !isolates(p, &e, bindings, Some(c.stream)) {
+                            return Err(e);
+                        }
                         let b = &bindings[c.stream];
                         let key = c.record.key(&b.schema);
                         log.warn(
@@ -774,6 +785,20 @@ impl Engine<'_> {
             )),
             other => other,
         }
+    }
+}
+
+/// Whether `e` is skipped and recorded as a dead letter rather than stopping the run: invalid records under
+/// `on_invalid: dead_letter`, conflicts on a stream with `on_conflict: dead_letter`. With `stream: None` (a batch
+/// that may mix streams), whether bisecting could isolate such a record.
+fn isolates(p: &PipelineConfig, e: &Error, bindings: &[StreamBinding], stream: Option<usize>) -> bool {
+    match e.kind {
+        ErrorKind::InvalidRecord => p.on_invalid == OnInvalid::DeadLetter,
+        ErrorKind::Conflict => match stream {
+            Some(s) => bindings[s].config.on_conflict == OnConflict::DeadLetter,
+            None => bindings.iter().any(|b| b.config.on_conflict == OnConflict::DeadLetter),
+        },
+        _ => false,
     }
 }
 
@@ -896,6 +921,7 @@ mod tests {
                 transactional: true,
                 idempotent: true,
                 exclusive_lock: true,
+                conflict_detection: false,
             }
         }
         fn lock(&mut self, _: &str) -> Result<()> {

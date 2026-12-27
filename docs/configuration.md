@@ -71,6 +71,7 @@ and never printed.
 | `soft_delete_column` | incremental only | — | Boolean or nullable column. A row whose value is `true` or not `NULL` is deleted from the destination |
 | `delete_missing` | full, cdc | `false` | After copying (in cdc mode: after the snapshot), delete destination rows whose key no longer exists in the source |
 | `transform` | no | none | Filter, mask and rename (below) |
+| `on_conflict` | no | `overwrite` | What to do when a destination row was changed or deleted by someone else since SyncForge last wrote it: `overwrite` (the destination is a replica; no detection), `fail` (stop the stream; nothing is overwritten) or `dead_letter` (keep the destination row, record the key and reason, continue). Detection roughly doubles write cost ([benchmarks](benchmarks.md)); see below |
 
 ### Transforms
 
@@ -101,6 +102,22 @@ transform to the source before comparing. In `incremental` and `cdc` modes, rows
 transform of their time, so a run whose transform changed stops until `--resync`. `full` rewrites every row
 anyway and needs no resync. In `full` mode, each run sends a delete for every source row the filter rejects
 (a no-op when the row is absent), so a filter that rejects most of a large table costs time.
+
+### Conflict detection
+
+With `on_conflict: fail` or `dead_letter`, the destination keeps a hash of every row SyncForge writes (in
+`syncforge.row_hashes`, or `_syncforge_row_hashes` in SQLite, written in the same transaction as the row). Each
+later change is checked against it under a row lock ([ADR-009](adr/009-conflict-detection-with-last-written-row-hashes.md)):
+
+- a row changed in the destination since SyncForge wrote it, or deleted there, is a **conflict**, unless the
+  change would leave the row exactly as it already is;
+- rows SyncForge has not written yet (present before detection was enabled, or inserted by someone else) are
+  adopted: overwritten once, then tracked. `reconcile` still reports them if they differ;
+- `run --resync` forgets the tracked rows of the streams it resynchronizes and overwrites deliberately.
+
+To resolve a conflict, revert the destination edit (the next run proceeds), or run `--resync` to make the
+destination equal to the source. Under `dead_letter`, the row stays conflicted, and each later change to it is
+dead-lettered too, until one of those happens.
 ## Destination table requirements
 
 SyncForge never creates or alters your tables. Before the first batch it checks each destination table and

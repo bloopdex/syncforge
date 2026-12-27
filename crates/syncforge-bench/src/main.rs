@@ -5,7 +5,9 @@
 
 use serde_json::json;
 use std::time::{Duration, Instant};
-use syncforge_core::config::{Endpoint, Mode, OnInvalid, PipelineConfig, RetryPolicy, StreamConfig, TlsMode};
+use syncforge_core::config::{
+    CdcConfig, Endpoint, Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy, StreamConfig, TlsMode,
+};
 use syncforge_core::connector::{Destination, Source, StreamBinding};
 use syncforge_core::engine::{Engine, RunOptions};
 use syncforge_core::log::{Format, Level, Logger};
@@ -38,6 +40,7 @@ fn stream(src: &str, dst: &str, cursor: Option<&str>) -> StreamConfig {
         delete_missing: false,
         soft_delete_column: None,
         transform: Default::default(),
+        on_conflict: Default::default(),
     }
 }
 
@@ -194,6 +197,64 @@ fn main() {
         report("incremental_1pct_changed", changed, el, st);
         let (el, st) = b.pg_run(&p);
         report("incremental_no_change", 0, el, st);
+    }
+    if want("conflicts") {
+        // Same copy with and without conflict detection (ADR-009: one locked lookup and one bookkeeping row per row).
+        for (name, policy) in [("overwrite", OnConflict::Overwrite), ("detect", OnConflict::Fail)] {
+            b.pg.exec("dst", "TRUNCATE orders;");
+            let mut s = stream("orders", "orders", None);
+            s.on_conflict = policy;
+            let p = pipeline(
+                &format!("conflict_{name}"),
+                src.clone(),
+                dst.clone(),
+                Mode::Full,
+                1000,
+                s,
+            );
+            let (el, st) = b.pg_run(&p);
+            report(&format!("conflicts_{name}_initial"), n, el, st);
+            let (el, st) = b.pg_run(&p);
+            report(&format!("conflicts_{name}_unchanged_rerun"), n, el, st);
+        }
+    }
+    if want("cdc") {
+        b.pg.exec("dst", "TRUNCATE orders;");
+        b.pg.exec("src", "CREATE PUBLICATION bench_pub FOR TABLE orders;");
+        let mut p = pipeline(
+            "cdc",
+            src.clone(),
+            dst.clone(),
+            Mode::Cdc,
+            1000,
+            stream("orders", "orders", None),
+        );
+        p.streams[0].lookback = None;
+        p.cdc = Some(CdcConfig {
+            publication: "bench_pub".into(),
+            slot: "bench_slot".into(),
+        });
+        let (el, st) = b.pg_run(&p);
+        report("cdc_snapshot", n, el, st);
+        let changed = (n / 100).max(1);
+        b.pg.exec(
+            "src",
+            &format!("UPDATE orders SET total = total + 1 WHERE id <= {changed}"),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("cdc_1pct_changed_one_txn", changed, el, st);
+        for i in 0..changed.min(1000) {
+            b.pg.exec(
+                "src",
+                &format!("UPDATE orders SET total = total + 1 WHERE id = {}", i + 1),
+            );
+        }
+        let (el, st) = b.pg_run(&p);
+        report("cdc_single_row_txns", changed.min(1000), el, st);
+        let (el, st) = b.pg_run(&p);
+        report("cdc_no_change", 0, el, st);
+        let mut s = PgSource::new(p.source.clone());
+        s.cdc_drop(p.cdc.as_ref().unwrap()).unwrap();
     }
     if want("reconcile") {
         let p = pipeline(

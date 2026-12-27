@@ -113,7 +113,7 @@ re-applying.
 | I2 | A checkpoint never advances past a change that has not been durably applied | Checkpoint written in the destination transaction; state store written only after the commit |
 | I3 | A replayed batch has no additional effect | Upsert/delete by key; identical rows not rewritten; crash tests at every protocol step |
 | I4 | Invalid records are never dropped silently | `on_invalid: fail` (default) stops; `dead_letter` records key + reason; both counted in the run |
-| I5 | Conflicts are never resolved silently | v1 is one-way (the destination is a replica); conflict policies *(planned, v2/v4)* |
+| I5 | Conflicts are never resolved silently | One-way pipelines treat the destination as a replica by default (`on_conflict: overwrite`); with `fail` or `dead_letter`, edits to rows SyncForge wrote are detected against stored row hashes (ADR-009). Bidirectional conflicts *(planned, v4)* |
 | I6 | Credentials never appear in logs, errors, state or history | `Secret` with redacted `Debug`/`Display`; passwords only from env/file; URL passwords refused; PostgreSQL `DETAIL` never copied into messages; leak tests |
 | I7 | Only one runner applies a given pipeline at a time | PostgreSQL: session advisory lock, re-taken on every reconnect; SQLite: OS file lock. A second runner exits with code 4 |
 

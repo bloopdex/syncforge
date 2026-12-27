@@ -30,6 +30,8 @@ two-host deployment, and `fsync=off` makes them an upper bound for commit cost. 
 | `incremental_initial` / `_1pct_changed` / `_no_change` | Cursor mode: first run, after updating 1% of rows, and with no changes |
 | `reconcile_pg_pg` | Row-by-row comparison of source and destination |
 | `full_pg_sqlite` | Full copy into a SQLite file |
+| `conflicts_{overwrite,detect}_{initial,unchanged_rerun}` | The full copy and rerun without and with conflict detection (`on_conflict: fail`, ADR-009) |
+| `cdc_snapshot` / `_1pct_changed_one_txn` / `_single_row_txns` / `_no_change` | CDC: first run (slot + snapshot), then the log after one 1% `UPDATE`, after 1000 one-row transactions, and with nothing to read |
 
 ## Baseline — 2026-12-27, Windows 11, x86_64, PostgreSQL 18.7 (local), release build
 
@@ -99,3 +101,37 @@ same machine and harness as above:
 
 Accepted: the old guard could not sync `json` columns at all and skipped case-only changes in `citext` columns.
 No optimization was attempted; casting each column to text in the guard is the likely cost.
+
+## v2 features — 2026-12-27, Windows 11, PostgreSQL 18.7 (local), release build, 100k rows
+
+Raw output: `cargo run --release -p syncforge-bench -- 100000 conflicts,cdc`.
+
+**CDC** (one run):
+
+| Scenario | rows | time |
+|---|---|---|
+| `cdc_snapshot` (slot creation + full copy) | 100,000 | 1.678 s (59,597 rows/s), comparable to `full_pg_pg_initial` |
+| `cdc_1pct_changed_one_txn` | 1,000 | 0.216 s |
+| `cdc_single_row_txns` (1000 transactions) | 1,000 | 0.238 s |
+| `cdc_no_change` | 0 | 0.071 s |
+
+A run that reads the log costs about 0.07 s fixed (connections, discovery, slot checks), plus about
+0.15–0.2 ms per change at this size. That time has not been profiled further.
+
+**Conflict detection** costs one locked read of the current rows plus a bookkeeping row per written row
+(ADR-009).
+
+| Scenario | overwrite (2 runs) | detect, first build (1 run) | detect, after P2 (2 runs) |
+|---|---|---|---|
+| full initial | 1.815 / 1.769 s | 2.967 s | 3.433 / 3.240 s |
+| full unchanged rerun | 1.602 / 1.673 s | 4.567 s | 3.577 / 3.479 s |
+
+**P2 — rewriting unchanged bookkeeping rows (fixed).** The first build rewrote every row's hash on every run, even
+when it was unchanged. A rerun was therefore slower than the initial copy. The upsert now updates only hashes that
+differ (`WHERE row_hashes.row_hash <> EXCLUDED.row_hash`). The unchanged rerun went from 4.567 s to about 3.5 s
+(−23%).
+
+**Accepted:** detection costs about 1.8–2.1× overwrite at this size. The remaining cost is the locked read
+(`FOR UPDATE` writes each locked tuple), the hash lookup and decoding the current rows. It has not been broken
+down further. The lock stays: without it, an edit committed between the read and the upsert would be
+overwritten silently. Detection is opt-in.

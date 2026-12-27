@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
 use syncforge_core::config::Endpoint;
+use syncforge_core::conflict::{self, Track};
 use syncforge_core::connector::{ApplyStats, Capabilities, Destination, Position, StreamBinding};
 use syncforge_core::model::{Change, Key, LogicalType, Op, Record, Value};
 use syncforge_core::{Error, ErrorKind, Result, failpoint, segments};
@@ -20,6 +21,15 @@ const BOOKKEEPING: &str = "CREATE TABLE IF NOT EXISTS _syncforge_checkpoints (
     position TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (pipeline, scope)
+)";
+
+/// Hashes of the rows SyncForge last wrote, for streams with conflict detection (ADR-009). Created on demand.
+const ROW_HASHES: &str = "CREATE TABLE IF NOT EXISTS _syncforge_row_hashes (
+    pipeline TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    row_hash TEXT NOT NULL,
+    PRIMARY KEY (pipeline, scope, key_hash)
 )";
 
 pub struct SqliteDestination {
@@ -107,6 +117,73 @@ fn from_sql(v: ValueRef<'_>) -> Value {
         ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
         ValueRef::Blob(b) => Value::Bytes(b.to_vec()),
     }
+}
+
+/// A destination row (the binding's columns, in order) in the canonical model.
+fn decode_row(b: &StreamBinding, r: &rusqlite::Row<'_>, ctx: &str) -> Result<Record> {
+    let values = b
+        .schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let v = from_sql(r.get_ref(i).map_err(|e| sq_error(e, ctx))?);
+            let v = match (&col.ty, v) {
+                (LogicalType::Bytes, Value::Text(s)) => Value::Bytes(s.into_bytes()),
+                (_, v) => v,
+            };
+            v.coerce_to(&col.ty)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Record { values })
+}
+
+/// The bookkeeping for one change of a stream with conflict detection, checked against the row as it is now
+/// (ADR-009). The caller holds the write transaction, so nothing changes in between.
+fn check_conflict(
+    tx: &rusqlite::Transaction<'_>,
+    pipeline: &str,
+    t: &Table,
+    b: &StreamBinding,
+    c: &Change,
+    ctx: &str,
+) -> Result<(String, Track)> {
+    let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
+    let cond: Vec<String> = b
+        .schema
+        .key_names()
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!("{} = ?{}", quote_ident(k), i + 1))
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {}",
+        cols.join(", "),
+        t.quoted,
+        cond.join(" AND ")
+    );
+    let key = b
+        .schema
+        .key
+        .iter()
+        .map(|&i| to_sql(&c.record.values[i]))
+        .collect::<Result<Vec<_>>>()?;
+    let mut st = tx.prepare_cached(&sql).map_err(|e| sq_error(e, ctx))?;
+    let mut rows = st.query(params_from_iter(key)).map_err(|e| sq_error(e, ctx))?;
+    let current = match rows.next().map_err(|e| sq_error(e, ctx))? {
+        Some(r) => Some(decode_row(b, r, ctx)?),
+        None => None,
+    };
+    let kh = c.record.key(&b.schema).hash_hex();
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT row_hash FROM _syncforge_row_hashes WHERE pipeline = ?1 AND scope = ?2 AND key_hash = ?3",
+            [pipeline, b.scope(), &kh],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sq_error(e, ctx))?;
+    Ok((kh, conflict::check(b, stored.as_deref(), current.as_ref(), c)?))
 }
 
 impl SqliteDestination {
@@ -268,6 +345,7 @@ impl Destination for SqliteDestination {
             transactional: true,
             idempotent: true,
             exclusive_lock: true,
+            conflict_detection: true,
         }
     }
 
@@ -305,6 +383,9 @@ impl Destination for SqliteDestination {
         let ctx = self.ctx();
         let c = self.conn()?;
         c.execute_batch(BOOKKEEPING).map_err(|e| sq_error(e, &ctx))?;
+        if bindings.iter().any(conflict::detects) {
+            c.execute_batch(ROW_HASHES).map_err(|e| sq_error(e, &ctx))?;
+        }
         let mut tables = HashMap::new();
         for b in bindings {
             let name = &b.config.destination;
@@ -426,16 +507,32 @@ impl Destination for SqliteDestination {
                 .get(b.scope())
                 .ok_or_else(|| Error::internal(format!("stream {} used before prepare", b.scope())))?;
             let (upsert, delete) = statements(t, b);
-            stmts.push((b, op, if op == Op::Upsert { upsert } else { delete }, seg));
+            stmts.push((b, t.clone(), op, if op == Op::Upsert { upsert } else { delete }, seg));
         }
         let c = self.conn()?;
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| sq_error(e, &ctx))?;
         let mut stats = ApplyStats::default();
-        for (b, op, sql, seg) in stmts {
+        for (b, t, op, sql, seg) in stmts {
             let mut st = tx.prepare_cached(&sql).map_err(|e| sq_error(e, &ctx))?;
             for ch in seg {
+                let track = conflict::detects(b)
+                    .then(|| check_conflict(&tx, pipeline, &t, b, ch, &ctx))
+                    .transpose()?;
+                match &track {
+                    Some((kh, Track::Set(h))) => tx.execute(
+                        "INSERT INTO _syncforge_row_hashes (pipeline, scope, key_hash, row_hash) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (pipeline, scope, key_hash) DO UPDATE SET row_hash = excluded.row_hash",
+                        [pipeline, b.scope(), kh, h],
+                    ),
+                    Some((kh, Track::Remove)) => tx.execute(
+                        "DELETE FROM _syncforge_row_hashes WHERE pipeline = ?1 AND scope = ?2 AND key_hash = ?3",
+                        [pipeline, b.scope(), kh],
+                    ),
+                    None => Ok(0),
+                }
+                .map_err(|e| sq_error(e, &ctx))?;
                 match op {
                     Op::Upsert => {
                         let vals = ch.record.values.iter().map(to_sql).collect::<Result<Vec<_>>>()?;
@@ -466,16 +563,33 @@ impl Destination for SqliteDestination {
     }
 
     fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()> {
-        if self.read_checkpoint(pipeline, scope)?.is_none() {
+        if !self.path.exists() {
             return Ok(());
         }
+        let had = self.read_checkpoint(pipeline, scope)?.is_some();
         let ctx = self.ctx();
-        self.conn()?
-            .execute(
+        let c = self.conn()?;
+        if had {
+            c.execute(
                 "DELETE FROM _syncforge_checkpoints WHERE pipeline = ?1 AND scope = ?2",
                 [pipeline, scope],
             )
             .map_err(|e| sq_error(e, &ctx))?;
+        }
+        let tracked: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_syncforge_row_hashes'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| sq_error(e, &ctx))?;
+        if tracked > 0 {
+            c.execute(
+                "DELETE FROM _syncforge_row_hashes WHERE pipeline = ?1 AND scope = ?2",
+                [pipeline, scope],
+            )
+            .map_err(|e| sq_error(e, &ctx))?;
+        }
         Ok(())
     }
 
@@ -516,21 +630,7 @@ impl Destination for SqliteDestination {
         let mut rows = st.query(params_from_iter(params)).map_err(|e| sq_error(e, &ctx))?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(|e| sq_error(e, &ctx))? {
-            let values = b
-                .schema
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    let v = from_sql(r.get_ref(i).map_err(|e| sq_error(e, &ctx))?);
-                    let v = match (&col.ty, v) {
-                        (LogicalType::Bytes, Value::Text(s)) => Value::Bytes(s.into_bytes()),
-                        (_, v) => v,
-                    };
-                    v.coerce_to(&col.ty)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            out.push(Record { values });
+            out.push(decode_row(b, r, &ctx)?);
         }
         Ok(out)
     }

@@ -2,6 +2,7 @@
 //! This crate has no database dependency; connectors live in their own crates (docs/architecture.md §2).
 
 pub mod config;
+pub mod conflict;
 pub mod connector;
 pub mod engine;
 mod error;
@@ -62,6 +63,7 @@ mod tests {
                 delete_missing: false,
                 soft_delete_column: None,
                 transform: Default::default(),
+                on_conflict: Default::default(),
             },
             schema: Schema {
                 columns: vec![Column {
