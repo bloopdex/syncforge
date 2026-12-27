@@ -28,6 +28,8 @@ pub struct RunStats {
     pub upserted: u64,
     pub deleted: u64,
     pub dead_lettered: u64,
+    /// Changes left out because the destination row was written later (`on_conflict: latest`).
+    pub superseded: u64,
     pub batches: u64,
     pub retries: u64,
     pub recovered_checkpoints: u64,
@@ -39,6 +41,7 @@ impl RunStats {
         self.upserted += o.upserted;
         self.deleted += o.deleted;
         self.dead_lettered += o.dead_lettered;
+        self.superseded += o.superseded;
         self.batches += o.batches;
         self.retries += o.retries;
         self.recovered_checkpoints += o.recovered_checkpoints;

@@ -48,11 +48,7 @@ fn binding(table: &str, cols: Vec<Column>) -> StreamBinding {
 }
 
 fn up(vals: Vec<Value>) -> Change {
-    Change {
-        stream: 0,
-        op: Op::Upsert,
-        record: Record { values: vals },
-    }
+    Change::upsert(0, Record { values: vals })
 }
 
 fn setup(sql: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -246,10 +242,7 @@ fn destination_edits_to_tracked_rows_are_conflicts() {
     );
     b.config.on_conflict = syncforge_core::config::OnConflict::Fail;
     let row = |id: i64, v: &str| up(vec![Value::Int(id), Value::Text(v.into())]);
-    let del = |id: i64| Change {
-        op: Op::Delete,
-        ..row(id, "")
-    };
+    let del = |id: i64| Change::delete(0, row(id, "").record);
     let mut d = SqliteDestination::new(&ep(&p)).unwrap();
     d.prepare("p", std::slice::from_ref(&b)).unwrap();
     let pos = |n: i64| Position(serde_json::json!({ "n": n }));

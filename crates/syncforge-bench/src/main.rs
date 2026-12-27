@@ -242,6 +242,7 @@ fn main() {
         p.cdc = Some(CdcConfig {
             publication: "bench_pub".into(),
             slot: "bench_slot".into(),
+            bidirectional: false,
         });
         let (el, st) = b.pg_run(&p);
         report("cdc_snapshot", n, el, st);

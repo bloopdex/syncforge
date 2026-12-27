@@ -99,6 +99,10 @@ Pipelines with several tables can synchronize them concurrently with `parallelis
 PostgreSQL destinations): about 4× faster for four tables in our measurements, each table still fenced so no two
 runners ever write it at once.
 
+Two writable PostgreSQL databases can also be kept in step both ways: two `cdc` pipelines with
+`bidirectional: true`. A change is never echoed back, concurrent writes resolve to the later commit on both sides,
+and deletes always win ([bidirectional sync](docs/configuration.md#bidirectional-sync)).
+
 ## Documentation
 
 | | |
@@ -108,7 +112,7 @@ runners ever write it at once.
 | [Guarantees](docs/guarantees.md) | Promises, limits and recovery behavior |
 | [Connectors](docs/connectors.md) | Type mappings, privileges and per-database behavior |
 | [Security](docs/security.md) | Threat model and controls |
-| [Testing](docs/testing.md) | The test suite and the 23 failure scenarios |
+| [Testing](docs/testing.md) | The test suite and the 24 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
 | [Library and connectors](docs/sdk.md) | Embedding the engine, writing a connector, the contract suite |

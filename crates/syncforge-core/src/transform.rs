@@ -205,11 +205,7 @@ mod tests {
         let (t, dest) = Transform::compile(&cfg(), "s", &schema(), Some(&key)).unwrap();
         assert_eq!(dest.columns[2].name, "email_hash");
         assert_eq!(dest.columns[2].ty, LogicalType::Text);
-        let up = |r| Change {
-            stream: 0,
-            op: Op::Upsert,
-            record: r,
-        };
+        let up = |r| Change::upsert(0, r);
         let kept = t.change(&up(row(1, Some("eu"), "a@x")));
         assert_eq!(kept.op, Op::Upsert);
         let Value::Text(h) = &kept.record.values[2] else {

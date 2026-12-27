@@ -1301,3 +1301,157 @@ fn parallel_streams_converge_and_are_fenced_per_stream() {
     assert_ne!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("both write destination table"), "{}", stderr(&o));
 }
+
+fn bidi_cfg() -> String {
+    let pipe = |name: &str, from: &str, to: &str| {
+        format!(
+            "  - name: {name}
+    source: {{ kind: postgres, url: \"{from}\", tls: disable }}
+    destination: {{ kind: postgres, url: \"{to}\", tls: disable }}
+    mode: cdc
+    cdc: {{ publication: sf_pub, slot: sf_{name}, bidirectional: true }}
+    batch_size: 50
+    streams:
+      - source: public.orders
+"
+        )
+    };
+    format!(
+        "version: 1\npipelines:\n{}{}",
+        pipe("a_to_b", "SRC_URL", "DST_URL"),
+        pipe("b_to_a", "DST_URL", "SRC_URL")
+    )
+}
+
+/// Runs both directions and returns the records each read.
+fn run_both(cfg: &Path) -> (serde_json::Value, serde_json::Value) {
+    let r = ok(&syncforge(cfg, &["--json", "run"], None));
+    for p in r.as_array().unwrap() {
+        assert_eq!(p["status"], "succeeded", "{r}");
+    }
+    (r[0]["stats"].clone(), r[1]["stats"].clone())
+}
+
+/// F24: bidirectional — two writable databases ("src" = A, "dst" = B) paired by two cdc pipelines. Pairing fills
+/// in rows only one side has; concurrent writes converge to the later commit, deletes win, and changes one
+/// direction applied are never sent back (no echo).
+#[test]
+fn bidirectional_pair_converges_without_echo() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 200);
+    for db in ["src", "dst"] {
+        env.pg.exec(db, "CREATE PUBLICATION sf_pub FOR TABLE orders");
+    }
+    env.pg
+        .exec("dst", "INSERT INTO orders (id, customer) VALUES (900001, 'only on B')");
+    let cfg = env.config(&bidi_cfg());
+    let o = syncforge(&cfg, &["--json", "doctor"], None);
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    for check in ["bidirectional", "track_commit_timestamp"] {
+        let n = doc
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["findings"].as_array().unwrap())
+            .filter(|f| f["check"].as_str().unwrap().contains(check) && f["health"] == "ok")
+            .count();
+        assert_eq!(n, 2, "{check} ok for both directions: {doc}");
+    }
+    let (ab, ba) = run_both(&cfg);
+    env.assert_equal("orders");
+    assert_eq!(env.pg.scalar_i64("src", "SELECT count(*) FROM orders"), 201);
+    assert_eq!(
+        (ab["superseded"].as_u64(), ba["superseded"].as_u64()),
+        (Some(0), Some(0)),
+        "{ab} {ba}"
+    );
+    // No echo: neither direction reads what the other applied.
+    let (ab, ba) = run_both(&cfg);
+    assert_eq!(
+        (ab["records_read"].as_u64(), ba["records_read"].as_u64()),
+        (Some(0), Some(0)),
+        "{ab} {ba}"
+    );
+
+    // Two changes to one row in consecutive batches: the second committed at A before the first was applied at B,
+    // and still applies, because B knows the row was last written by this pipeline.
+    env.pg.exec("src", "UPDATE orders SET total = total + 1 WHERE id <= 60");
+    env.pg.exec("src", "UPDATE orders SET status = 'second' WHERE id = 1");
+    let (ab, _) = run_both(&cfg);
+    assert_eq!(ab["batches"].as_u64(), Some(2), "{ab}");
+    env.assert_equal("orders");
+
+    // Concurrent writes; every B write commits after the A writes it competes with.
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET status = 'a' WHERE id BETWEEN 1 AND 10;
+         DELETE FROM orders WHERE id = 20;
+         INSERT INTO orders (id, customer) VALUES (500000, 'A'), (600000, 'only A');",
+    );
+    env.pg.exec(
+        "dst",
+        "UPDATE orders SET status = 'b' WHERE id BETWEEN 5 AND 15;
+         UPDATE orders SET status = 'b' WHERE id = 20;
+         DELETE FROM orders WHERE id = 30;
+         INSERT INTO orders (id, customer) VALUES (500000, 'B');",
+    );
+    env.pg.exec("src", "UPDATE orders SET status = 'late a' WHERE id = 30");
+    let (ab, ba) = run_both(&cfg);
+    env.assert_equal("orders");
+    let status = |id: i64| {
+        env.pg
+            .scalar_text("src", &format!("SELECT status FROM orders WHERE id = {id}"))
+    };
+    assert_eq!(status(3).as_deref(), Some("a"));
+    assert_eq!(status(7).as_deref(), Some("b"), "the later write wins");
+    assert_eq!(status(12).as_deref(), Some("b"));
+    let gone = env
+        .pg
+        .scalar_i64("src", "SELECT count(*) FROM orders WHERE id IN (20, 30)");
+    assert_eq!(gone, 0, "a delete wins over a later update");
+    assert_eq!(
+        env.pg
+            .scalar_text("src", "SELECT customer FROM orders WHERE id = 500000")
+            .as_deref(),
+        Some("B")
+    );
+    assert_eq!(
+        env.pg
+            .scalar_i64("dst", "SELECT count(*) FROM orders WHERE id = 600000"),
+        1
+    );
+    // A→B lost 5..10, 30 (update of a row B deleted) and 500000; B→A lost 20 (update of a row A deleted).
+    assert_eq!(
+        (ab["superseded"].as_u64(), ba["superseded"].as_u64()),
+        (Some(8), Some(1)),
+        "{ab} {ba}"
+    );
+    let (ab, ba) = run_both(&cfg);
+    assert_eq!(
+        (ab["records_read"].as_u64(), ba["records_read"].as_u64()),
+        (Some(0), Some(0)),
+        "{ab} {ba}"
+    );
+
+    // One-way policies on the same pair are refused where they cannot work.
+    let sqlite = env.dir.path().join("d.db").display().to_string().replace('\\', "/");
+    let c = env.config(&format!(
+        "version: 1
+pipelines:
+  - name: to_sqlite
+    source: {{ kind: postgres, url: \"SRC_URL\", tls: disable }}
+    destination: {{ kind: sqlite, path: \"{sqlite}\" }}
+    mode: cdc
+    cdc: {{ publication: sf_pub, slot: sf_lite }}
+    streams:
+      - {{ source: public.orders, on_conflict: latest }}
+"
+    ));
+    let o = syncforge(&c, &["run"], None);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(
+        stderr(&o).contains("cannot resolve conflicts by commit time"),
+        "{}",
+        stderr(&o)
+    );
+}

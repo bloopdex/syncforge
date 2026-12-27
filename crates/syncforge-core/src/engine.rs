@@ -7,7 +7,7 @@
 use crate::config::{CdcConfig, Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy};
 use crate::connector::{ApplyStats, Destination, Position, Source, StreamBinding};
 use crate::log::Logger;
-use crate::model::{Change, Key, Op, value_from_json};
+use crate::model::{Change, Key, value_from_json};
 use crate::reconcile::OrderedScan;
 use crate::state::{DeadLetter, RunStats, RunStatus, StateStore};
 use crate::transform::{Transform, outputs};
@@ -230,6 +230,7 @@ impl Engine<'_> {
                 ("upserted", stats.upserted.into()),
                 ("deleted", stats.deleted.into()),
                 ("dead_lettered", stats.dead_lettered.into()),
+                ("superseded", stats.superseded.into()),
                 ("retries", stats.retries.into()),
                 ("duration_ms", duration_ms.into()),
             ],
@@ -269,6 +270,15 @@ impl Engine<'_> {
         {
             return Err(Error::config(format!(
                 "stream {}: this destination cannot detect conflicts; use on_conflict: overwrite",
+                b.scope()
+            )));
+        }
+        if !self.destination.capabilities().latest_wins
+            && let Some(b) = bindings.iter().find(|b| crate::conflict::latest(b))
+        {
+            return Err(Error::config(format!(
+                "stream {}: this destination cannot resolve conflicts by commit time; on_conflict: latest needs a \
+                 postgres destination",
                 b.scope()
             )));
         }
@@ -931,11 +941,7 @@ impl Engine<'_> {
                             }
                             Some(s) if s.key(&b.schema).cmp_canonical(&k) == Ordering::Equal => break,
                             _ => {
-                                missing.push(Change {
-                                    stream: b.index,
-                                    op: Op::Delete,
-                                    record: row.clone(),
-                                });
+                                missing.push(Change::delete(b.index, row.clone()));
                                 break;
                             }
                         }
@@ -983,6 +989,7 @@ impl Engine<'_> {
         let applied = self.apply_isolating(run, &out.bindings, scope, &changes, prev, next, log, stats)?;
         stats.upserted += applied.upserted;
         stats.deleted += applied.deleted;
+        stats.superseded += applied.superseded;
         stats.batches += 1;
         failpoint::hit("after_apply")?;
         // The destination holds the truth for transactional destinations; a failure here is repaired next run.
@@ -1058,6 +1065,7 @@ impl Engine<'_> {
                 Ok(ApplyStats {
                     upserted: l.upserted + r.upserted,
                     deleted: l.deleted + r.deleted,
+                    superseded: l.superseded + r.superseded,
                 })
             }
             Err(e) if e.kind == ErrorKind::InvalidRecord => Err(e.with_hint(
@@ -1118,7 +1126,7 @@ mod tests {
     use crate::config::{Mode, StreamConfig};
     use crate::connector::{Capabilities, ReadBatch};
     use crate::log::{Format, Level};
-    use crate::model::{Column, LogicalType, Record, Schema, Value};
+    use crate::model::{Column, LogicalType, Op, Record, Schema, Value};
     use crate::state::MemoryState;
     use std::collections::BTreeMap;
 
@@ -1166,14 +1174,7 @@ mod tests {
             };
             Ok(ReadBatch {
                 exhausted: rows.len() < limit,
-                changes: rows
-                    .into_iter()
-                    .map(|record| Change {
-                        stream: b.index,
-                        op: Op::Upsert,
-                        record,
-                    })
-                    .collect(),
+                changes: rows.into_iter().map(|record| Change::upsert(b.index, record)).collect(),
                 next,
             })
         }
@@ -1206,6 +1207,7 @@ mod tests {
                 exclusive_lock: true,
                 conflict_detection: false,
                 parallel_apply: self.parallel.is_some(),
+                latest_wins: false,
             }
         }
         fn lock(&mut self, name: &str) -> Result<()> {

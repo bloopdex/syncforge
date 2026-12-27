@@ -108,7 +108,14 @@ new row (upsert) or the key (delete), so replaying in commit order converges to 
 current value of such columns from the source before applying the batch. A later change to that row is applied
 after it anyway; a row that no longer exists was deleted later, and that delete follows in the log.
 
-**Retention.** The slot makes the source keep WAL from the oldest unapplied change. A pipeline that stops running
+**Bidirectional** (`cdc.bidirectional: true`, PostgreSQL 16+): the slot is read with pgoutput's `origin 'none'`, so
+changes written under a replication origin (what the other direction applied) are left out
+([ADR-011](adr/011-bidirectional-sync-with-origins-and-commit-times.md)). Every change carries its source
+commit time, which the destination compares under `on_conflict: latest`.
+
+**Retention.** The slot makes the source keep WAL from the oldest unapplied change. When the log has nothing more, the position
+moves to the server's flushed WAL, so transactions that produced no rows (unpublished tables, filtered origins)
+are not retained. A pipeline that stops running
 makes WAL grow without bound. Run it on a schedule (`run --every`), cap retention with `max_slot_wal_keep_size`,
 and remove the slot of a retired pipeline with `syncforge drop-slot -p <pipeline>`.
 
@@ -152,6 +159,12 @@ as one batch of N changes.
 - **Conflict detection** (`on_conflict: fail`/`dead_letter`): before each set-based statement, the current rows of
   its keys are read `FOR UPDATE` and checked with their stored hashes in the same transaction
   ([ADR-009](adr/009-conflict-detection-with-last-written-row-hashes.md)).
+- **`on_conflict: latest`** (PostgreSQL 14+, `track_commit_timestamp = on`): the destination creates the
+  replication origin `syncforge:<database>:<pipeline>` and writes under it from every session, which needs
+  `GRANT EXECUTE ON FUNCTION pg_replication_origin_oid(text), pg_replication_origin_create(text),
+  pg_replication_origin_session_setup(text)` for non-superusers. Before each statement it reads the current rows
+  `FOR UPDATE` with `pg_xact_commit_timestamp_origin(xmin)` (who wrote them last, and when) and leaves out the
+  changes that lose ([configuration](configuration.md#bidirectional-sync)). No bookkeeping table.
 - **Run lock:** `pg_try_advisory_lock(1600082758, hashtext(pipeline))`, held for the session and re-taken after
   every reconnect. If it is held when re-taking it (the server may not have noticed our dropped session yet, or
   another process took it in between), the attempt is retried like a connection error; nothing is written

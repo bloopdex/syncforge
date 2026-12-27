@@ -21,9 +21,43 @@ pub fn row_hash(r: &Record) -> String {
     blake3::Hash::from(r.content_hash()).to_hex().to_string()
 }
 
-/// Whether `b`'s destination must track rows and check changes against them.
+/// Whether `b`'s destination must track row hashes and check changes against them (ADR-009).
 pub fn detects(b: &StreamBinding) -> bool {
-    b.config.on_conflict != OnConflict::Overwrite
+    matches!(b.config.on_conflict, OnConflict::Fail | OnConflict::DeadLetter)
+}
+
+/// Whether `b` resolves conflicts by commit time (`on_conflict: latest`, ADR-011).
+pub fn latest(b: &StreamBinding) -> bool {
+    b.config.on_conflict == OnConflict::Latest
+}
+
+/// Who last wrote a destination row, for [`latest_applies`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// This pipeline (its replication origin, or earlier in the same batch).
+    Us,
+    /// Anyone else, committed at this time in microseconds since the Unix epoch (`None`: unknown, so oldest).
+    Other(Option<i64>),
+}
+
+/// Whether change `c` is applied under `on_conflict: latest`, given the destination row and its last writer
+/// (ADR-011). Both directions of a bidirectional pair reach the same verdict, so they converge:
+/// - a delete always applies (there are no tombstones, so a delete must win to converge);
+/// - a change to a row this pipeline wrote last applies (the source's log is ordered);
+/// - otherwise the later commit wins, and an exact tie goes to the greater row hash;
+/// - an update of a row that is gone does not apply: the row was deleted here, and that delete wins;
+/// - snapshot rows (no origin) only fill in rows that are missing, so pairing never overwrites a row.
+pub fn latest_applies(current: Option<(&Record, Writer)>, c: &Change) -> bool {
+    match (c.op, current, c.origin) {
+        (Op::Delete, _, _) => true,
+        (Op::Upsert, None, o) => o.is_none_or(|o| o.inserted),
+        (Op::Upsert, Some((_, Writer::Us)), _) => true,
+        (Op::Upsert, Some(_), None) => false,
+        (Op::Upsert, Some((row, Writer::Other(at))), Some(o)) => match at {
+            None => true,
+            Some(at) => o.committed_us > at || (o.committed_us == at && row_hash(&c.record) > row_hash(row)),
+        },
+    }
 }
 
 /// Decides whether `c` may be applied, given the hash stored when SyncForge last wrote the row (`stored`) and the
@@ -106,6 +140,7 @@ mod tests {
             stream: 0,
             op,
             record: row(v),
+            origin: None,
         }
     }
 
@@ -136,5 +171,99 @@ mod tests {
             ok(Some(h(1)), Some(5), Op::Delete, 1).unwrap_err().kind,
             ErrorKind::Conflict
         );
+    }
+
+    /// Two databases holding one row write it concurrently (or not at all), each ships its change to the other,
+    /// and each applies what `latest_applies` lets through: for every combination they end with the same row.
+    #[test]
+    fn latest_converges_for_every_pair_of_concurrent_writes() {
+        use crate::model::Origin;
+        #[derive(Clone, Copy, Debug)]
+        enum W {
+            Nothing,
+            Write(i64, i64),
+            Delete(i64),
+        }
+        type Side = Option<(Record, Writer)>;
+        fn local(side: &mut Side, w: W) -> Option<Change> {
+            let at = |t, inserted| Origin {
+                committed_us: t,
+                inserted,
+            };
+            match w {
+                W::Nothing => None,
+                W::Write(v, t) => {
+                    let inserted = side.is_none();
+                    *side = Some((row(v), Writer::Other(Some(t))));
+                    Some(change(Op::Upsert, v).with_origin(at(t, inserted)))
+                }
+                W::Delete(t) => side.take().map(|_| change(Op::Delete, 0).with_origin(at(t, false))),
+            }
+        }
+        fn receive(side: &mut Side, c: Option<Change>) {
+            if let Some(c) = c
+                && latest_applies(side.as_ref().map(|(r, w)| (r, *w)), &c)
+            {
+                *side = (c.op == Op::Upsert).then(|| (c.record.clone(), Writer::Us));
+            }
+        }
+        let writes = |v| [W::Nothing, W::Write(v, 1), W::Write(v, 2), W::Delete(1), W::Delete(2)];
+        // The row starts written at A and copied to B, or absent on both.
+        for start in [Some(7), None] {
+            for wa in writes(10) {
+                for wb in writes(20) {
+                    let mut a: Side = start.map(|v| (row(v), Writer::Other(Some(0))));
+                    let mut b: Side = start.map(|v| (row(v), Writer::Us));
+                    let (ca, cb) = (local(&mut a, wa), local(&mut b, wb));
+                    receive(&mut b, ca);
+                    receive(&mut a, cb);
+                    let rows = |s: &Side| s.as_ref().map(|(r, _)| r.clone());
+                    assert_eq!(rows(&a), rows(&b), "start {start:?}, A {wa:?}, B {wb:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn latest_verdicts() {
+        use crate::model::Origin;
+        let at = |t, inserted| {
+            Some(Origin {
+                committed_us: t,
+                inserted,
+            })
+        };
+        let c = |op, v, o: Option<Origin>| Change {
+            origin: o,
+            ..change(op, v)
+        };
+        let r = row(1);
+        // Snapshot rows fill gaps only, except rows this pipeline wrote.
+        assert!(latest_applies(None, &c(Op::Upsert, 2, None)));
+        assert!(!latest_applies(
+            Some((&r, Writer::Other(Some(5)))),
+            &c(Op::Upsert, 2, None)
+        ));
+        assert!(latest_applies(Some((&r, Writer::Us)), &c(Op::Upsert, 2, None)));
+        // An update of a row deleted here loses to the delete; an insert of a new row applies.
+        assert!(!latest_applies(None, &c(Op::Upsert, 2, at(9, false))));
+        assert!(latest_applies(None, &c(Op::Upsert, 2, at(9, true))));
+        // Later commit wins; unknown local time counts as oldest; deletes always apply.
+        assert!(latest_applies(
+            Some((&r, Writer::Other(Some(5)))),
+            &c(Op::Upsert, 2, at(6, false))
+        ));
+        assert!(!latest_applies(
+            Some((&r, Writer::Other(Some(5)))),
+            &c(Op::Upsert, 2, at(4, false))
+        ));
+        assert!(latest_applies(
+            Some((&r, Writer::Other(None))),
+            &c(Op::Upsert, 2, at(4, false))
+        ));
+        assert!(latest_applies(
+            Some((&r, Writer::Other(Some(9)))),
+            &c(Op::Delete, 1, at(1, false))
+        ));
     }
 }

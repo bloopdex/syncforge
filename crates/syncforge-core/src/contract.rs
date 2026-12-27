@@ -5,7 +5,7 @@
 
 use crate::config::{OnConflict, StreamConfig};
 use crate::connector::{Destination, Position, StreamBinding};
-use crate::model::{Change, Column, Key, LogicalType, Op, Record, Schema, Value};
+use crate::model::{Change, Column, Key, LogicalType, Record, Schema, Value};
 use crate::{ErrorKind, Result};
 
 /// Creates the systems under test. Every table has the contract shape: `id` (64-bit integer, the key),
@@ -59,19 +59,11 @@ fn row(id: i64, v: Option<&str>, w: Option<&str>) -> Record {
 }
 
 fn up(stream: usize, id: i64, v: &str) -> Change {
-    Change {
-        stream,
-        op: Op::Upsert,
-        record: row(id, Some(v), Some("w")),
-    }
+    Change::upsert(stream, row(id, Some(v), Some("w")))
 }
 
 fn del(stream: usize, id: i64) -> Change {
-    Change {
-        stream,
-        op: Op::Delete,
-        record: row(id, None, None),
-    }
+    Change::delete(stream, row(id, None, None))
 }
 
 fn pos(n: u64) -> Position {
@@ -178,11 +170,7 @@ pub fn destination_suite(f: &mut dyn DestinationFixture) {
 
     // Atomicity: a rejected record (NULL into NOT NULL) rolls back the whole batch and its checkpoint.
     if caps.transactional {
-        let bad = Change {
-            stream: 0,
-            op: Op::Upsert,
-            record: row(9, None, None),
-        };
+        let bad = Change::upsert(0, row(9, None, None));
         let e = d
             .apply("contract", "s", &both, &[up(0, 8, "a8"), del(1, 1), bad], &pos(3))
             .expect_err("contract: NULL into a NOT NULL column must be refused");

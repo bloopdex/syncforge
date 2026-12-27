@@ -392,12 +392,49 @@ pub enum Op {
     Delete,
 }
 
-/// One operation on one record of one stream. For deletes, only the key columns are meaningful.
+/// Where and when a CDC change was made at the source, for resolving conflicts between two writable databases
+/// (`on_conflict: latest`, ADR-011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    /// Commit time of the source transaction, in microseconds since the Unix epoch.
+    pub committed_us: i64,
+    /// The source inserted the row (or moved it to a new key), rather than updating an existing one.
+    pub inserted: bool,
+}
+
+/// One operation on one record of one stream. For deletes, only the key columns are meaningful. Built with
+/// [`Change::upsert`] or [`Change::delete`], so fields can be added without breaking connectors.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Change {
     pub stream: usize,
     pub op: Op,
     pub record: Record,
+    /// Set by change-log sources (CDC); `None` for snapshot and polling reads.
+    pub origin: Option<Origin>,
+}
+
+impl Change {
+    pub fn upsert(stream: usize, record: Record) -> Change {
+        Change {
+            stream,
+            op: Op::Upsert,
+            record,
+            origin: None,
+        }
+    }
+    pub fn delete(stream: usize, record: Record) -> Change {
+        Change {
+            stream,
+            op: Op::Delete,
+            record,
+            origin: None,
+        }
+    }
+    pub fn with_origin(mut self, origin: Origin) -> Change {
+        self.origin = Some(origin);
+        self
+    }
 }
 
 /// Lossless JSON form of a value for checkpoints and JSON-based connectors. Floats travel as strings so NaN

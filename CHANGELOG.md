@@ -6,6 +6,20 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+### Added
+- Bidirectional sync between two PostgreSQL databases (ADR-011): two cdc pipelines with `cdc: { bidirectional: true }`.
+  Changes one direction applied are never sent back (replication origins; PostgreSQL 16+). Concurrent writes
+  converge to the later commit, deletes always win, and pairing fills in rows only one side has.
+- `on_conflict: latest` (mode cdc, PostgreSQL 14+ destination with `track_commit_timestamp = on`): the most recent
+  write wins by commit time. Losing changes are counted as `superseded` in run reports.
+
+### Changed
+- CDC: when the change log has nothing more, the checkpoint moves to the server's flushed WAL, so the slot no
+  longer retains WAL of transactions that produced no rows (writes to unpublished tables).
+- Library: `Change` is `#[non_exhaustive]`; build it with `Change::upsert`, `Change::delete` and `with_origin`.
+  `Change` gained `origin`, `Capabilities` gained `latest_wins`, `ApplyStats` and `RunStats` gained `superseded`,
+  `CdcConfig` gained `bidirectional`, `OnConflict` gained `Latest`.
+
 ## [3.0.0] — 2026-12-27
 
 Concurrent streams (ADR-010). Everything else measured for v3 and not built is listed with its numbers in

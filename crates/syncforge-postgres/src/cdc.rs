@@ -11,7 +11,7 @@ use serde_json::{Map, json};
 use std::collections::HashMap;
 use syncforge_core::config::{CdcConfig, Mode};
 use syncforge_core::connector::{Finding, Health, Position, ReadBatch, StreamBinding};
-use syncforge_core::model::{Change, Op, Record, Value, value_to_json};
+use syncforge_core::model::{Change, Op, Origin, Record, Value, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result};
 
 /// How a relation in the change log maps onto a stream.
@@ -142,6 +142,18 @@ impl PgSource {
         self.conn.close_portal();
         let lsn = self.conn.with(|c, ctx| {
             check_publication(c, cdc, &tables, ctx)?;
+            if cdc.bidirectional {
+                let v: i32 = c
+                    .query_one("SELECT current_setting('server_version_num')::int", &[])
+                    .map_err(|e| pg_error(e, ctx))?
+                    .get(0);
+                if v < 160000 {
+                    return Err(Error::config(format!(
+                        "{ctx}: a bidirectional pipeline needs PostgreSQL 16 or later at the source (pgoutput's origin \
+                         filter)"
+                    )));
+                }
+            }
             let slot = c
                 .query_opt(
                     "SELECT plugin::text, database = current_database() FROM pg_replication_slots WHERE slot_name = $1",
@@ -205,7 +217,7 @@ impl PgSource {
         let from_lsn = parse_lsn(from_lsn).map_err(|_| malformed())?;
         let limit_i32 = i32::try_from(limit).unwrap_or(i32::MAX);
         self.conn.close_portal();
-        let rows: Vec<Vec<u8>> = self.conn.with(|c, ctx| {
+        let (rows, flushed) = self.conn.with(|c, ctx| {
             let slot = c
                 .query_opt(
                     "SELECT confirmed_flush_lsn::text FROM pg_replication_slots
@@ -236,14 +248,31 @@ impl PgSource {
                 )
                 .map_err(|e| slot_error(pg_error(e, ctx), cdc))?;
             }
-            let rows = c
-                .query(
-                    "SELECT data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2,
-                        'proto_version', '1', 'publication_names', $3)",
-                    &[&cdc.slot, &limit_i32, &cdc.publication],
+            // The peek decodes at least this far; with nothing beyond, the position can move past transactions that
+            // produced no rows (unpublished tables, filtered origins), so the slot does not retain their WAL.
+            let flushed: String = c
+                .query_one(
+                    "SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
+                                  ELSE pg_current_wal_flush_lsn() END)::text",
+                    &[],
                 )
+                .map_err(|e| pg_error(e, ctx))?
+                .get(0);
+            // Bidirectional: leave out changes written under a replication origin (the other direction's applies).
+            let sql = if cdc.bidirectional {
+                "SELECT data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2,
+                    'proto_version', '1', 'publication_names', $3, 'origin', 'none')"
+            } else {
+                "SELECT data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2,
+                    'proto_version', '1', 'publication_names', $3)"
+            };
+            let rows = c
+                .query(sql, &[&cdc.slot, &limit_i32, &cdc.publication])
                 .map_err(|e| slot_error(pg_error(e, ctx), cdc))?;
-            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+            Ok((
+                rows.into_iter().map(|r| r.get(0)).collect::<Vec<Vec<u8>>>(),
+                parse_lsn(&flushed)?,
+            ))
         })?;
         let exhausted = rows.len() < limit;
         let mut rels: HashMap<u32, Option<Rel>> = HashMap::new();
@@ -251,9 +280,13 @@ impl PgSource {
         let mut fills: Vec<Fill> = Vec::new();
         let mut txn: Vec<(Change, Vec<usize>)> = Vec::new();
         let mut last = from_lsn;
+        let mut committed_us = 0i64;
         for data in &rows {
             match decode(data)? {
-                Message::Begin { .. } => txn.clear(),
+                Message::Begin { commit_ts, .. } => {
+                    txn.clear();
+                    committed_us = commit_ts.saturating_add(PG_EPOCH_US);
+                }
                 Message::Relation {
                     oid,
                     namespace,
@@ -267,7 +300,18 @@ impl PgSource {
                 Message::Insert { rel, new } => {
                     if let Some(r) = relation(&rels, rel)? {
                         let (record, missing) = record(bindings, r, &new, None)?;
-                        txn.push((change(r, Op::Upsert, record), missing));
+                        txn.push((
+                            change(
+                                r,
+                                Op::Upsert,
+                                record,
+                                Origin {
+                                    committed_us,
+                                    inserted: true,
+                                },
+                            ),
+                            missing,
+                        ));
                     }
                 }
                 Message::Update { rel, old, new } => {
@@ -275,19 +319,54 @@ impl PgSource {
                         let b = &bindings[r.stream];
                         let prior = old.as_deref().filter(|_| r.full);
                         let (record, missing) = record(bindings, r, &new, prior)?;
+                        let mut moved = false;
                         if let Some(old) = &old {
                             let (old_rec, _) = record_key_only(bindings, r, old)?;
                             if old_rec.key(&b.schema) != record.key(&b.schema) {
-                                txn.push((change(r, Op::Delete, old_rec), Vec::new()));
+                                txn.push((
+                                    change(
+                                        r,
+                                        Op::Delete,
+                                        old_rec,
+                                        Origin {
+                                            committed_us,
+                                            inserted: false,
+                                        },
+                                    ),
+                                    Vec::new(),
+                                ));
+                                moved = true;
                             }
                         }
-                        txn.push((change(r, Op::Upsert, record), missing));
+                        txn.push((
+                            change(
+                                r,
+                                Op::Upsert,
+                                record,
+                                Origin {
+                                    committed_us,
+                                    inserted: moved,
+                                },
+                            ),
+                            missing,
+                        ));
                     }
                 }
                 Message::Delete { rel, old } => {
                     if let Some(r) = relation(&rels, rel)? {
                         let (old_rec, _) = record_key_only(bindings, r, &old)?;
-                        txn.push((change(r, Op::Delete, old_rec), Vec::new()));
+                        txn.push((
+                            change(
+                                r,
+                                Op::Delete,
+                                old_rec,
+                                Origin {
+                                    committed_us,
+                                    inserted: false,
+                                },
+                            ),
+                            Vec::new(),
+                        ));
                     }
                 }
                 Message::Truncate { rels: truncated } => {
@@ -320,6 +399,9 @@ impl PgSource {
                 }
                 Message::Other(_) => {}
             }
+        }
+        if exhausted {
+            last = last.max(flushed);
         }
         let out = self.fill_unchanged(bindings, out, fills)?;
         Ok(ReadBatch {
@@ -459,13 +541,16 @@ fn relation(rels: &HashMap<u32, Option<Rel>>, oid: u32) -> Result<Option<&Rel>> 
     }
 }
 
-fn change(r: &Rel, op: Op, record: Record) -> Change {
-    Change {
-        stream: r.stream,
-        op,
-        record,
+fn change(r: &Rel, op: Op, record: Record, origin: Origin) -> Change {
+    match op {
+        Op::Upsert => Change::upsert(r.stream, record),
+        Op::Delete => Change::delete(r.stream, record),
     }
+    .with_origin(origin)
 }
+
+/// Microseconds from the Unix epoch to the PostgreSQL epoch (2000-01-01).
+const PG_EPOCH_US: i64 = 946_684_800_000_000;
 
 fn datum(d: &Datum, ty: &syncforge_core::model::LogicalType) -> Result<Option<Value>> {
     match d {
@@ -604,6 +689,39 @@ impl PgSource {
                 "the source role lacks the REPLICATION attribute (ALTER ROLE <role> REPLICATION)",
             )
         });
+        if cdc.bidirectional {
+            // This server is also the other direction's destination, which compares commit times.
+            let (version, track): (i32, bool) = self.conn.with(|c, ctx| {
+                c.query_one(
+                    "SELECT current_setting('server_version_num')::int, current_setting('track_commit_timestamp')::bool",
+                    &[],
+                )
+                .map(|r| (r.get(0), r.get(1)))
+                .map_err(|e| pg_error(e, ctx))
+            })?;
+            out.push(if version >= 160000 {
+                Finding::new(
+                    "bidirectional",
+                    Health::Ok,
+                    "PostgreSQL 16+: the change log can leave out replicated changes",
+                )
+            } else {
+                Finding::new(
+                    "bidirectional",
+                    Health::Fail,
+                    "a bidirectional pipeline needs PostgreSQL 16 or later at the source",
+                )
+            });
+            out.push(if track {
+                Finding::new("track_commit_timestamp", Health::Ok, "on")
+            } else {
+                Finding::new(
+                    "track_commit_timestamp",
+                    Health::Fail,
+                    "off: the paired pipeline writing this database resolves conflicts by commit time (set it on and restart)",
+                )
+            });
+        }
         let pub_tables: Vec<(String, String, Vec<String>)> = tables
             .iter()
             .zip(bindings)

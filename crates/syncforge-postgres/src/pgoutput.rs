@@ -24,6 +24,8 @@ pub(crate) struct RelColumn {
 pub(crate) enum Message {
     Begin {
         final_lsn: u64,
+        /// Microseconds since 2000-01-01 (the PostgreSQL epoch).
+        commit_ts: i64,
         xid: u32,
     },
     Commit {
@@ -123,9 +125,10 @@ pub(crate) fn decode(b: &[u8]) -> Result<Message> {
     let m = match tag {
         b'B' => {
             let final_lsn = r.u64()?;
-            let _commit_ts = r.u64()?;
+            let commit_ts = r.u64()? as i64;
             Message::Begin {
                 final_lsn,
+                commit_ts,
                 xid: r.u32()?,
             }
         }

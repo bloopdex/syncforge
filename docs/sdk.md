@@ -66,8 +66,11 @@ The essentials:
   isolation. `Locked` means another runner holds the pipeline. A value the destination cannot store exactly is
   refused, never altered.
 - `capabilities()` states what is promised: `transactional`, `idempotent`, `exclusive_lock`,
-  `conflict_detection`, `parallel_apply`. For conflict detection, call `syncforge_core::conflict::check` inside
-  the batch transaction, with the current row read under lock (ADR-009). With `parallel_apply`, several sessions
+  `conflict_detection`, `parallel_apply`, `latest_wins`. For conflict detection, call
+  `syncforge_core::conflict::check` inside the batch transaction, with the current row read under lock
+  (ADR-009). With `latest_wins`, call `conflict::latest_applies` with the current row and its last writer
+  (`Writer::Us` for rows this pipeline wrote, else `Writer::Other(commit time)`), apply only what it allows, and
+  count the rest in `ApplyStats::superseded` (ADR-011). With `parallel_apply`, several sessions
   of one run apply different streams at once, and `lock` is also called with `"<pipeline>:<stream scope>"` names:
   each such lock must exclude other sessions like the pipeline lock, be released by `unlock`, and be re-taken
   with every other held lock after a reconnect (ADR-010). The contract suite checks exclusion, not the re-take
@@ -75,7 +78,9 @@ The essentials:
 
 **Source**
 - `discover` resolves a stream's columns, types and key, and refuses what it cannot read faithfully. `read`
-  returns changes after an opaque `Position` that only the connector interprets. `scan` serves reconciliation
+  returns changes after an opaque `Position` that only the connector interprets. Build changes with `Change::upsert` and
+  `Change::delete`; a change-log source adds `.with_origin(Origin { committed_us, inserted })`, the source commit
+  time and whether the row was inserted, which `on_conflict: latest` needs. `scan` serves reconciliation
   and the delete sweep, in canonical key order. A source must not modify anything.
 - Optional: `cdc_start`, `cdc_read`, `cdc_drop` for `mode: cdc` (ADR-008), and `diagnose` for `syncforge doctor`.
 

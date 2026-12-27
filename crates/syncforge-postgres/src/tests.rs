@@ -460,6 +460,7 @@ fn cdc_cfg() -> syncforge_core::config::CdcConfig {
     syncforge_core::config::CdcConfig {
         publication: "pub".into(),
         slot: "sf_test".into(),
+        bidirectional: false,
     }
 }
 
@@ -531,11 +532,21 @@ fn cdc_applies_logged_changes_in_commit_order() {
     assert_eq!(dst.read_checkpoint("p", "@cdc").unwrap(), Some(end.clone()));
 
     // A crash after the destination commit but before the slot moved: a new reader from the checkpoint releases
-    // the slot and sees nothing new.
+    // the slot and sees nothing new. Writes to unpublished tables produce no rows, yet the position moves past
+    // them, so the slot does not retain their WAL.
+    pg.exec(
+        "src",
+        "CREATE TABLE unrelated (x int); INSERT INTO unrelated VALUES (1)",
+    );
     let mut again = PgSource::new(ep(&pg, "src"));
     let again_b = cdc_bindings(&mut again, &["t", "k"]);
     let b = again.cdc_read(&cdc_cfg(), &again_b, &end, 100).unwrap();
-    assert!(b.changes.is_empty() && b.exhausted && b.next == end);
+    let lsn = |p: &Position| crate::pgoutput::parse_lsn(p.get("lsn").unwrap().as_str().unwrap()).unwrap();
+    assert!(
+        b.changes.is_empty() && b.exhausted && lsn(&b.next) > lsn(&end),
+        "{:?}",
+        b.next
+    );
 
     // The slot never moves past the checkpoint, so an older position means changes were taken elsewhere.
     let e = again.cdc_read(&cdc_cfg(), &again_b, &start, 100).unwrap_err();

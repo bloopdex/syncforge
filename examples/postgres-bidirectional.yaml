@@ -1,0 +1,19 @@
+# Two writable PostgreSQL databases (16+) kept in step both ways (docs/configuration.md#bidirectional-sync).
+# On both servers: wal_level = logical, track_commit_timestamp = on, and
+#   CREATE PUBLICATION app_pub FOR TABLE public.orders;
+version: 1
+pipelines:
+  - name: a_to_b
+    source: { kind: postgres, url: "postgres://sync@db-a:5432/app", password_env: A_PASSWORD }
+    destination: { kind: postgres, url: "postgres://sync@db-b:5432/app", password_env: B_PASSWORD }
+    mode: cdc
+    cdc: { publication: app_pub, slot: syncforge_a_to_b, bidirectional: true }
+    streams:
+      - source: public.orders
+  - name: b_to_a
+    source: { kind: postgres, url: "postgres://sync@db-b:5432/app", password_env: B_PASSWORD }
+    destination: { kind: postgres, url: "postgres://sync@db-a:5432/app", password_env: A_PASSWORD }
+    mode: cdc
+    cdc: { publication: app_pub, slot: syncforge_b_to_a, bidirectional: true }
+    streams:
+      - source: public.orders

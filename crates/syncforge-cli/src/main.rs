@@ -531,6 +531,12 @@ fn human_report(r: &RunReport) -> String {
         r.stats.dead_lettered,
         r.stats.retries
     );
+    if r.stats.superseded > 0 {
+        s.insert_str(
+            s.len() - 1,
+            &format!(", superseded by newer destination writes {}", r.stats.superseded),
+        );
+    }
     for st in &r.streams {
         if let Some(e) = &st.error {
             s.push_str(&format!("  stream {} failed: {e}\n", st.stream));

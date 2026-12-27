@@ -83,6 +83,7 @@ mod tests {
             record: Record {
                 values: vec![Value::Int(id)],
             },
+            origin: None,
         };
         let batch = vec![
             c(0, Op::Upsert, 1),

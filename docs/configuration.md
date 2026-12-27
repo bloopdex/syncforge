@@ -33,6 +33,7 @@ Complete, validated examples are in [`examples/`](../examples).
 | `mode` | yes | — | `full`, `incremental` or `cdc` (see [guarantees](guarantees.md)) |
 | `cdc.publication` | cdc only | — | A publication on the source that includes every stream's table (see [connectors](connectors.md#change-data-capture-mode-cdc)) |
 | `cdc.slot` | no | `syncforge_<name>` | The replication slot SyncForge creates and owns. Lowercase letters, digits, `_`; one per pipeline |
+| `cdc.bidirectional` | no | `false` | One direction of a pair of pipelines that write each other's database (see [bidirectional sync](#bidirectional-sync)). Its change log leaves out what the other direction applied; streams resolve conflicts with `latest`; transforms and `delete_missing` are refused. Needs PostgreSQL 16+ at the source |
 | `batch_size` | no | `1000` | Rows per batch (1–100000). Each batch is one destination transaction |
 | `parallelism` | no | `1` | Streams synchronized at once (1–64), each by a worker with its own source and destination connections ([ADR-010](adr/010-concurrent-streams-with-per-stream-locks.md)). `full` and `incremental` only, PostgreSQL destinations only; each stream still runs its batches in order. Uses up to 3 × N extra connections |
 | `on_invalid` | no | `fail` | `fail`: stop the stream at the first record the destination rejects. `dead_letter`: record its key and reason, skip it, continue |
@@ -72,7 +73,7 @@ and never printed.
 | `soft_delete_column` | incremental only | — | Boolean or nullable column. A row whose value is `true` or not `NULL` is deleted from the destination |
 | `delete_missing` | full, cdc | `false` | After copying (in cdc mode: after the snapshot), delete destination rows whose key no longer exists in the source |
 | `transform` | no | none | Filter, mask and rename (below) |
-| `on_conflict` | no | `overwrite` | What to do when a destination row was changed or deleted by someone else since SyncForge last wrote it: `overwrite` (the destination is a replica; no detection), `fail` (stop the stream; nothing is overwritten) or `dead_letter` (keep the destination row, record the key and reason, continue). Detection roughly doubles write cost ([benchmarks](benchmarks.md)); see below |
+| `on_conflict` | no | `overwrite` | What to do when a destination row was changed or deleted by someone else since SyncForge last wrote it: `overwrite` (the destination is a replica; no detection), `fail` (stop the stream; nothing is overwritten) or `dead_letter` (keep the destination row, record the key and reason, continue). Detection roughly doubles write cost ([benchmarks](benchmarks.md)); see below. `latest` (mode cdc, postgres destination): the most recent write wins by commit time and deletes always win; see [bidirectional sync](#bidirectional-sync) |
 
 ### Transforms
 
@@ -119,6 +120,50 @@ later change is checked against it under a row lock ([ADR-009](adr/009-conflict-
 To resolve a conflict, revert the destination edit (the next run proceeds), or run `--resync` to make the
 destination equal to the source. Under `dead_letter`, the row stays conflicted, and each later change to it is
 dead-lettered too, until one of those happens.
+
+### Bidirectional sync
+
+Two writable PostgreSQL databases A and B are paired by two cdc pipelines, one per direction, each with
+`bidirectional: true` and its own slot ([ADR-011](adr/011-bidirectional-sync-with-origins-and-commit-times.md)):
+
+```yaml
+pipelines:
+  - name: a_to_b
+    source: { kind: postgres, url: "postgres://sync@a/app", password_env: A_PASSWORD }
+    destination: { kind: postgres, url: "postgres://sync@b/app", password_env: B_PASSWORD }
+    mode: cdc
+    cdc: { publication: app_pub, slot: syncforge_a_to_b, bidirectional: true }
+    streams: [ { source: public.orders } ]
+  - name: b_to_a
+    source: { kind: postgres, url: "postgres://sync@b/app", password_env: B_PASSWORD }
+    destination: { kind: postgres, url: "postgres://sync@a/app", password_env: A_PASSWORD }
+    mode: cdc
+    cdc: { publication: app_pub, slot: syncforge_b_to_a, bidirectional: true }
+    streams: [ { source: public.orders } ]
+```
+
+Both servers need PostgreSQL 16 or later, `wal_level = logical` and `track_commit_timestamp = on` (a restart).
+The publication must exist on both. The destination role must be allowed to use replication origins:
+`GRANT EXECUTE ON FUNCTION pg_replication_origin_oid(text), pg_replication_origin_create(text),
+pg_replication_origin_session_setup(text) TO <role>` (superusers already can). Run both pipelines on a schedule,
+e.g. `syncforge run` every minute.
+
+How conflicts resolve:
+
+- a change is never sent back to the side it came from (no echo);
+- when both sides change a row before either change arrives, the later commit wins on both sides; an exact tie
+  goes to the same row on both sides;
+- **deletes always win**: a delete applies even over a later update, and an update of a row the other side
+  deleted is dropped. Without tombstones this is the only rule under which both sides agree;
+- the first run of each direction (pairing) only fills in rows the destination lacks; rows both sides have but
+  that differ are left as they are, and `reconcile` lists them. Pair while writes are quiet, then reconcile.
+
+Changes that lost are counted as `superseded` in the run report. Commit times are wall-clock times, so keep both
+servers' clocks synchronized (NTP): with skew `s`, a write up to `s` older can win. A pair is exactly two
+databases: changes are not forwarded to a third.
+
+`on_conflict: latest` can also be used alone in a one-way cdc pipeline, when people edit the destination: their
+edits are kept until the source changes the row again later.
 ## Destination table requirements
 
 SyncForge never creates or alters your tables. Before the first batch it checks each destination table and

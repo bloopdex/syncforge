@@ -72,6 +72,7 @@ Each required failure scenario, and the test that proves the behavior. All of th
 | F21 | Source column added between runs | `incremental`/`cdc` stop before reading; `--resync` re-copies every row with the new column | `added_source_column_is_never_half_synchronized` |
 | F22 | Destination edited by someone else | With `on_conflict: fail` the stream stops and nothing is overwritten; with `dead_letter` the edited rows are kept and recorded and the rest applies; `--resync` overwrites deliberately | `destination_edits_are_conflicts_not_silent_overwrites`, `destination_edits_to_tracked_rows_are_conflicts` (SQLite) |
 | F23 | A second runner (or a stale session) reaches a stream a worker is writing | Refused per stream ("another SyncForge run is writing stream …"); the other streams synchronize; nothing is written twice. Crash during concurrent batches: the next runs converge | `parallel_streams_converge_and_are_fenced_per_stream` (with and without `parallelism`), contract suite |
+| F24 | Both databases of a bidirectional pair change the same rows before either change arrives; a row changes twice across two batches | Both converge: later commit wins, deletes win, rows only one side had are filled in at pairing; the next runs read nothing (no echo); superseded changes are counted. A pipeline's own earlier write never makes its later change lose | `bidirectional_pair_converges_without_echo` |
 
 Other behavior with dedicated tests:
 - One runner per pipeline: `concurrent_runner_is_refused`.

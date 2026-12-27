@@ -7,9 +7,9 @@ use crate::conn::Conn;
 use crate::{collated, connect, pg_error, quote_ident, quote_literal, value_from_text};
 use postgres::Client;
 use serde_json::Map;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syncforge_core::config::Endpoint;
-use syncforge_core::conflict::{self, Track};
+use syncforge_core::conflict::{self, Track, Writer};
 use syncforge_core::connector::{ApplyStats, Capabilities, Destination, Position, StreamBinding};
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Value, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result, failpoint, segments};
@@ -42,6 +42,8 @@ pub struct PgDestination {
     /// Run locks held (the pipeline's, then one per stream), re-taken by a new connection.
     locked: Vec<String>,
     tables: HashMap<String, DestTable>,
+    /// With `on_conflict: latest`: the pipeline's replication origin (name, id), set up on every connection.
+    origin: Option<(String, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ struct DestTable {
     delete_sql: String,
     /// With conflict detection: locks and reads the current rows of a key-only payload.
     current_sql: Option<String>,
+    /// With `on_conflict: latest`: the same, plus each row's last writer (replication origin id) and commit time.
+    latest_sql: Option<String>,
 }
 
 impl PgDestination {
@@ -65,6 +69,7 @@ impl PgDestination {
             client: None,
             locked: Vec::new(),
             tables: HashMap::new(),
+            origin: None,
         }
     }
 
@@ -84,6 +89,10 @@ impl PgDestination {
                     e
                 })?;
             }
+            if let Some((name, _)) = &self.origin {
+                c.execute("SELECT pg_replication_origin_session_setup($1)", &[name])
+                    .map_err(|e| origin_error(pg_error(e, &self.ctx())))?;
+            }
             self.client = Some(c);
         }
         Ok(self.client.as_mut().unwrap())
@@ -96,6 +105,54 @@ impl PgDestination {
             self.client = None;
         }
         r
+    }
+
+    /// `on_conflict: latest` (ADR-011): checks commit timestamps are recorded, creates the pipeline's replication
+    /// origin if needed and writes under it from now on, so its rows are told apart from local writes (and a
+    /// bidirectional source leaves them out of its change log).
+    fn setup_origin(&mut self, pipeline: &str) -> Result<()> {
+        if self.origin.is_some() {
+            return Ok(());
+        }
+        let origin =
+            self.with_client(|c, ctx| {
+                let r = c
+                .query_one(
+                    "SELECT current_setting('server_version_num')::int, current_setting('track_commit_timestamp')::bool,
+                            current_database()",
+                    &[],
+                )
+                .map_err(|e| pg_error(e, ctx))?;
+                if r.get::<_, i32>(0) < 140000 {
+                    return Err(Error::config(format!(
+                        "{ctx}: on_conflict: latest needs PostgreSQL 14 or later at the destination"
+                    )));
+                }
+                if !r.get::<_, bool>(1) {
+                    return Err(Error::config(format!("{ctx}: track_commit_timestamp is off")).with_hint(
+                    "on_conflict: latest compares commit times: set track_commit_timestamp = on and restart the \
+                     server (rows committed before that count as oldest)",
+                ));
+                }
+                // Origins are cluster-wide: the database name keeps pipelines of different databases apart.
+                let name = format!("syncforge:{}:{pipeline}", r.get::<_, String>(2));
+                let id: Option<u32> = c
+                    .query_one("SELECT pg_replication_origin_oid($1)", &[&name])
+                    .map_err(|e| origin_error(pg_error(e, ctx)))?
+                    .get(0);
+                let id = match id {
+                    Some(id) => id,
+                    None => c
+                        .query_one("SELECT pg_replication_origin_create($1)", &[&name])
+                        .map_err(|e| origin_error(pg_error(e, ctx)))?
+                        .get(0),
+                };
+                c.execute("SELECT pg_replication_origin_session_setup($1)", &[&name])
+                    .map_err(|e| origin_error(pg_error(e, ctx)))?;
+                Ok((name, id))
+            })?;
+        self.origin = Some(origin);
+        Ok(())
     }
 
     fn table(&self, b: &StreamBinding) -> Result<DestTable> {
@@ -122,6 +179,20 @@ fn try_lock(c: &mut Client, name: &str, ctx: &str) -> Result<()> {
             },
         )
         .with_hint("wait for it to finish; the lock is released automatically when that process exits"))
+    }
+}
+
+fn origin_error(e: Error) -> Error {
+    if e.message.contains("42501") {
+        e.with_hint(
+            "on_conflict: latest writes under a replication origin: GRANT EXECUTE ON FUNCTION \
+             pg_replication_origin_oid(text), pg_replication_origin_create(text), \
+             pg_replication_origin_session_setup(text) TO the destination role (docs/connectors.md)",
+        )
+    } else if e.message.contains("55006") {
+        e.with_hint("another session is writing under this pipeline's replication origin; is another runner active?")
+    } else {
+        e
     }
 }
 
@@ -298,6 +369,53 @@ fn check_conflicts(
     Ok((set_keys, set_hashes, removed))
 }
 
+/// `on_conflict: latest`: locks and reads the current rows of a segment's keys with their last writer and commit
+/// time, and returns the changes `conflict::latest_applies` lets through (ADR-011). Rows written earlier in this
+/// transaction (`written`) or under the pipeline's origin count as this pipeline's own.
+#[allow(clippy::too_many_arguments)]
+fn resolve_latest(
+    tx: &mut postgres::Transaction<'_>,
+    b: &StreamBinding,
+    seg: &[Change],
+    latest_sql: &str,
+    keys: &str,
+    types: &[LogicalType],
+    origin: Option<u32>,
+    written: &HashSet<(usize, String)>,
+    ctx: &str,
+) -> Result<(Vec<Change>, u64)> {
+    let n = types.len();
+    let mut current = HashMap::new();
+    for row in tx.query(latest_sql, &[&keys]).map_err(|e| pg_error(e, ctx))? {
+        let values = types
+            .iter()
+            .zip(&b.schema.columns)
+            .enumerate()
+            .map(|(i, (dty, col))| value_from_text(row.get::<_, Option<String>>(i), dty)?.coerce_to(&col.ty))
+            .collect::<Result<Vec<_>>>()?;
+        let r = Record { values };
+        let k = r.key(&b.schema).hash_hex();
+        let roident: Option<u32> = row.get(n);
+        let writer = if roident.is_some() && roident == origin || written.contains(&(b.index, k.clone())) {
+            Writer::Us
+        } else {
+            Writer::Other(row.get(n + 1))
+        };
+        current.insert(k, (r, writer));
+    }
+    let (mut kept, mut superseded) = (Vec::new(), 0);
+    for c in seg {
+        let cur = current.get(&c.record.key(&b.schema).hash_hex());
+        if conflict::latest_applies(cur.map(|(r, w)| (r, *w)), c) {
+            kept.push(c.clone());
+        } else if cur.is_none_or(|(r, _)| *r != c.record) {
+            // Left out and different from the row: a write that lost (not a snapshot row already in place).
+            superseded += 1;
+        }
+    }
+    Ok((kept, superseded))
+}
+
 impl Destination for PgDestination {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -306,6 +424,7 @@ impl Destination for PgDestination {
             exclusive_lock: true,
             conflict_detection: true,
             parallel_apply: true,
+            latest_wins: true,
         }
     }
 
@@ -344,7 +463,7 @@ impl Destination for PgDestination {
         })
     }
 
-    fn prepare(&mut self, _pipeline: &str, bindings: &[StreamBinding]) -> Result<()> {
+    fn prepare(&mut self, pipeline: &str, bindings: &[StreamBinding]) -> Result<()> {
         // CREATE … IF NOT EXISTS still demands CREATE privilege, so a pre-created table must not be "created" again.
         self.with_client(|c, ctx| {
             let exists: bool = c
@@ -418,7 +537,7 @@ impl Destination for PgDestination {
                 }
             }
             let (upsert_sql, delete_sql) = statements(&info, &json_native, b);
-            let current_sql = conflict::detects(b).then(|| {
+            let read_sql = |extra: &str, join: &str| {
                 let tbl = &info.qualified;
                 let cols: Vec<String> = b.schema.columns.iter().map(|c| text_expr("t", &c.name)).collect();
                 let on: Vec<String> = b
@@ -428,10 +547,18 @@ impl Destination for PgDestination {
                     .map(|k| format!("t.{k} = r.{k}", k = quote_ident(k)))
                     .collect();
                 format!(
-                    "SELECT {} FROM {tbl} t JOIN jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r ON {} \
+                    "SELECT {}{extra} FROM {tbl} t JOIN jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r ON {}{join} \
                      FOR UPDATE OF t",
                     cols.join(", "),
                     on.join(" AND ")
+                )
+            };
+            let current_sql = conflict::detects(b).then(|| read_sql("", ""));
+            // The row's last writer: its replication origin (0: a local session) and commit time in µs since 1970.
+            let latest_sql = conflict::latest(b).then(|| {
+                read_sql(
+                    ", x.roident, (extract(epoch FROM x.timestamp) * 1000000)::bigint",
+                    " CROSS JOIN LATERAL pg_xact_commit_timestamp_origin(t.xmin) x",
                 )
             });
             self.tables.insert(
@@ -443,8 +570,12 @@ impl Destination for PgDestination {
                     upsert_sql,
                     delete_sql,
                     current_sql,
+                    latest_sql,
                 },
             );
+        }
+        if bindings.iter().any(conflict::latest) {
+            self.setup_origin(pipeline)?;
         }
         if bindings.iter().any(conflict::detects) {
             self.with_client(|c, ctx| {
@@ -510,13 +641,49 @@ impl Destination for PgDestination {
                 .current_sql
                 .clone()
                 .map(|q| (q, payload(b, &t.json_native, seg, true), t.types.clone()));
-            stmts.push((b, seg, op, sql, payload(b, &t.json_native, seg, key_only), detect));
+            let latest = t.latest_sql.clone().map(|q| {
+                (
+                    q,
+                    payload(b, &t.json_native, seg, true),
+                    t.types.clone(),
+                    t.json_native.clone(),
+                )
+            });
+            stmts.push((
+                b,
+                seg,
+                op,
+                sql,
+                payload(b, &t.json_native, seg, key_only),
+                detect,
+                latest,
+            ));
         }
         let pos = checkpoint.to_json_string();
+        let origin = self.origin.as_ref().map(|o| o.1);
         self.with_client(|c, ctx| {
             let mut tx = c.transaction().map_err(|e| pg_error(e, ctx))?;
             let mut stats = ApplyStats::default();
-            for (b, seg, op, sql, data, detect) in &stmts {
+            let mut written = HashSet::new();
+            for (b, seg, op, sql, data, detect, latest) in &stmts {
+                if let Some((latest_sql, keys, types, json_native)) = latest {
+                    let (kept, superseded) =
+                        resolve_latest(&mut tx, b, seg, latest_sql, keys, types, origin, &written, ctx)?;
+                    stats.superseded += superseded;
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    let data = payload(b, json_native, &kept, *op == Op::Delete);
+                    let n = tx.execute(sql.as_str(), &[&data]).map_err(|e| pg_error(e, ctx))?;
+                    match op {
+                        Op::Upsert => {
+                            stats.upserted += n;
+                            written.extend(kept.iter().map(|c| (b.index, c.record.key(&b.schema).hash_hex())));
+                        }
+                        Op::Delete => stats.deleted += n,
+                    }
+                    continue;
+                }
                 let tracks = match detect {
                     Some((current_sql, keys, types)) => Some(check_conflicts(
                         &mut tx,

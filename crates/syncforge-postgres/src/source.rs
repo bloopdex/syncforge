@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use syncforge_core::config::{CdcConfig, Endpoint, Mode, StreamConfig};
 use syncforge_core::connector::{Finding, Position, ReadBatch, Source, StreamBinding};
 use syncforge_core::engine::{key_from_position, malformed_checkpoint};
-use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Schema, value_from_json, value_to_json};
+use syncforge_core::model::{Change, Column, Key, LogicalType, Record, Schema, value_from_json, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result};
 
 pub struct PgSource {
@@ -335,10 +335,10 @@ impl Source for PgSource {
         let mut changes = Vec::with_capacity(records.len());
         for (row, record) in rows.iter().zip(records) {
             let deleted = t.soft_delete.is_some() && row.last().cloned().flatten().as_deref() == Some("t");
-            changes.push(Change {
-                stream: b.index,
-                op: if deleted { Op::Delete } else { Op::Upsert },
-                record,
+            changes.push(if deleted {
+                Change::delete(b.index, record)
+            } else {
+                Change::upsert(b.index, record)
             });
         }
         let next = match (changes.last(), mode) {

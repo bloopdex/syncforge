@@ -96,6 +96,8 @@ struct CdcWire {
     publication: String,
     #[serde(default)]
     slot: Option<String>,
+    #[serde(default)]
+    bidirectional: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +201,8 @@ pub enum OnConflict {
     Fail,
     /// Leave the destination row as it is, record the conflict in the dead-letter table and continue.
     DeadLetter,
+    /// CDC only: the most recent write wins, by commit time; deletes always win (ADR-011).
+    Latest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +339,9 @@ pub struct CdcConfig {
     pub publication: String,
     /// The replication slot SyncForge owns: created by the first run, removed by `syncforge drop-slot`.
     pub slot: String,
+    /// One of two pipelines that write each other's database (ADR-011): the change log leaves out changes the
+    /// other direction applied, and every stream resolves conflicts with `on_conflict: latest`.
+    pub bidirectional: bool,
 }
 
 /// A lowercase SQL name, usable unquoted in pgoutput's option list.
@@ -475,6 +482,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 Some(CdcConfig {
                     publication: c.publication,
                     slot,
+                    bidirectional: c.bidirectional.unwrap_or(false),
                 })
             }
             (Mode::Cdc, None) => {
@@ -508,6 +516,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
         if p.streams.is_empty() {
             errors.push(format!("{at}.streams: at least one stream is required"));
         }
+        let bidirectional = cdc.as_ref().is_some_and(|c| c.bidirectional);
         let mut dests = HashSet::new();
         let mut streams = Vec::new();
         for (j, s) in p.streams.into_iter().enumerate() {
@@ -541,6 +550,29 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             if mode == Mode::Cdc && s.lookback_secs.is_some() {
                 errors.push(format!("{sat}.lookback_secs: only incremental mode uses it"));
             }
+            match s.on_conflict.as_deref() {
+                Some("latest") if mode != Mode::Cdc => errors.push(format!(
+                    "{sat}.on_conflict: latest compares commit times, which only mode cdc reads"
+                )),
+                Some(o) if bidirectional && o != "latest" => errors.push(format!(
+                    "{sat}.on_conflict: a bidirectional pipeline resolves conflicts with latest, not {o}"
+                )),
+                _ => {}
+            }
+            if bidirectional && s.delete_missing == Some(true) {
+                errors.push(format!(
+                    "{sat}.delete_missing: a bidirectional snapshot must not delete rows the other database has"
+                ));
+            }
+            if bidirectional
+                && s.transform
+                    .as_ref()
+                    .is_some_and(|t| !(t.filter.is_empty() && t.mask.is_empty() && t.rename.is_empty()))
+            {
+                errors.push(format!(
+                    "{sat}.transform: a bidirectional pipeline copies rows unchanged; transformed rows would be sent back"
+                ));
+            }
             if let Some(k) = &s.key
                 && k.is_empty()
             {
@@ -564,12 +596,14 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 soft_delete_column: s.soft_delete_column,
                 transform: transform(s.transform.unwrap_or_default(), &format!("{sat}.transform"), errors),
                 on_conflict: match s.on_conflict.as_deref() {
+                    None if bidirectional => OnConflict::Latest,
                     None | Some("overwrite") => OnConflict::Overwrite,
                     Some("fail") => OnConflict::Fail,
                     Some("dead_letter") => OnConflict::DeadLetter,
+                    Some("latest") => OnConflict::Latest,
                     Some(o) => {
                         errors.push(format!(
-                            "{sat}.on_conflict: unknown policy '{o}' (expected overwrite, fail or dead_letter)"
+                            "{sat}.on_conflict: unknown policy '{o}' (expected overwrite, fail, dead_letter or latest)"
                         ));
                         OnConflict::Overwrite
                     }
@@ -839,6 +873,39 @@ pipelines:
             .replace("cursor: updated_at, ", "");
         let e = parse_str(&s).unwrap_err().message;
         assert!(e.contains("parallelism: cdc applies one ordered change log"), "{e}");
+    }
+
+    #[test]
+    fn bidirectional_resolves_by_latest_and_refuses_what_would_echo_or_destroy() {
+        let cdc = |extra: &str, stream: &str| {
+            OK.replace(
+                "    mode: incremental\n",
+                &format!("    mode: cdc\n    cdc: {{ publication: p{extra} }}\n"),
+            )
+            .replace("cursor: updated_at, key: [id]", stream)
+        };
+        let c = parse_str(&cdc(", bidirectional: true", "key: [id]")).unwrap();
+        assert!(c.pipelines[0].cdc.as_ref().unwrap().bidirectional);
+        assert_eq!(c.pipelines[0].streams[0].on_conflict, OnConflict::Latest);
+        let c = parse_str(&cdc("", "key: [id], on_conflict: latest")).unwrap();
+        assert!(!c.pipelines[0].cdc.as_ref().unwrap().bidirectional);
+        assert_eq!(c.pipelines[0].streams[0].on_conflict, OnConflict::Latest);
+        let e = parse_str(&cdc(
+            ", bidirectional: true",
+            "key: [id], on_conflict: fail, delete_missing: true, transform: { rename: { a: b } }",
+        ))
+        .unwrap_err()
+        .message;
+        assert!(e.contains("resolves conflicts with latest, not fail"), "{e}");
+        assert!(e.contains("must not delete rows the other database has"), "{e}");
+        assert!(e.contains("transformed rows would be sent back"), "{e}");
+        let e = parse_str(&OK.replace("key: [id]", "key: [id], on_conflict: latest"))
+            .unwrap_err()
+            .message;
+        assert!(
+            e.contains("latest compares commit times, which only mode cdc reads"),
+            "{e}"
+        );
     }
 
     #[test]

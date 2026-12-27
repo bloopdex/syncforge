@@ -162,12 +162,17 @@ pub struct Capabilities {
     /// destination also takes a lock per stream (`lock` with `"<pipeline>:<stream scope>"`), so a second runner is
     /// kept off every stream a worker is still writing.
     pub parallel_apply: bool,
+    /// Streams with `on_conflict: latest` are supported (ADR-011): the destination writes under a replication origin
+    /// of the pipeline, reads who last wrote each row and when, and applies what `conflict::latest_applies` allows.
+    pub latest_wins: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ApplyStats {
     pub upserted: u64,
     pub deleted: u64,
+    /// Changes left out because the destination row won (`on_conflict: latest`).
+    pub superseded: u64,
 }
 
 pub trait Destination: Send {
