@@ -1,11 +1,4 @@
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            bin="$(ls -d "/c/Program Files/PostgreSQL/"*/bin | sort -V | tail -1)"
-            echo "SYNCFORGE_PG_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
-          else
-            bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
-            echo "SYNCFORGE_PG_BIN=$bin" >> "$GITHUB_ENV"
-          fi
-          "$bin/postgres" --version# SyncForge CI.
+# SyncForge CI.
 #   test:         fmt, clippy (warnings denied) and every test on Linux and Windows, against the runner's
 #                 preinstalled PostgreSQL. SYNCFORGE_REQUIRE_PG=1 turns a missing PostgreSQL into a failure, so a
 #                 database test can never be skipped and still pass.
