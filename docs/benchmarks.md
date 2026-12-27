@@ -83,3 +83,19 @@ instead of the extended protocol. Text-key tables gain far more (6.5×, and the 
 **Not yet done.** Only a database created with `C` collation, or an index declared `COLLATE "C"` on the key, lets
 PostgreSQL skip the one sort per run. The `doctor` diagnostics planned for v2 should suggest that index for large
 text-keyed tables.
+
+## Cost of the pre-release correctness fixes (D10–D12) — 2026-12-27, paired, 100k rows
+
+The skip-identical-rows guard now compares text forms under `COLLATE "C"` (D11), and serde_json keeps numbers
+exact (`arbitrary_precision`, D10). Old binary = commit `0443b3a`, new = `7a308dd`, two alternating runs each,
+same machine and harness as above:
+
+| Scenario | old (run 1 / run 2) | new (run 1 / run 2) | change |
+|---|---|---|---|
+| full initial | 1.776 s / 1.765 s | 1.910 s / 2.063 s | 8–17% slower |
+| full unchanged rerun | 1.573 s / 1.540 s | 1.661 s / 1.682 s | 6–9% slower |
+| reconcile | 0.913 s / 0.873 s | 0.907 s / 0.901 s | within noise |
+| PG → SQLite | 1.202 s / 0.807 s | 0.846 s / 0.823 s | within noise (old run 1 is an outlier) |
+
+Accepted: the old guard could not sync `json` columns at all and skipped case-only changes in `citext` columns.
+No optimization was attempted; casting each column to text in the guard is the likely cost.
