@@ -17,6 +17,8 @@ use syncforge_core::state::{RunStatus, StateStore};
 use syncforge_core::{Error, ErrorKind, Result};
 use syncforge_state::SqliteState;
 
+mod serve;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
@@ -109,6 +111,25 @@ enum Command {
         /// Pipeline name; may be omitted when the file defines only one.
         #[arg(short, long)]
         pipeline: Option<String>,
+    },
+    /// Serve the management API (docs/api.md): run history, run triggers, dead letters and Prometheus metrics,
+    /// behind a bearer token. With --every, also runs every pipeline on that schedule.
+    Serve {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        listen: std::net::SocketAddr,
+        /// Environment variable holding the API token (at least 16 characters).
+        #[arg(long, conflicts_with = "token_file", required_unless_present = "token_file")]
+        token_env: Option<String>,
+        /// File holding the API token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Run every pipeline in order, with this pause between rounds (e.g. 30s, 5m, 1h).
+        #[arg(long, value_parser = parse_duration)]
+        every: Option<Duration>,
+        /// Allow a non-loopback address although the API has no TLS of its own.
+        #[arg(long)]
+        allow_remote_plaintext: bool,
     },
     /// Check a pipeline end to end without synchronizing: connections, tables, privileges, checkpoints and source
     /// health (replication slot lag, cursor indexes). May create SyncForge's bookkeeping tables, never yours.
@@ -339,13 +360,7 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
             let p = cfg.pipeline_or_only(pipeline.as_deref())?;
             let state = SqliteState::open(&cfg.state)?;
             let rows = state.dead_letters(&p.name, *limit)?;
-            let v = json!(
-                rows.iter()
-                    .map(|r| json!({"id": r.id, "run": r.run, "stream": r.stream,
-                "key": serde_json::from_str::<serde_json::Value>(&r.key).unwrap_or_default(),
-                "reason": r.reason, "created_at": r.created_at}))
-                    .collect::<Vec<_>>()
-            );
+            let v = json!(rows.iter().map(dead_letter_json).collect::<Vec<_>>());
             print(cli, &v, || {
                 rows.iter()
                     .map(|r| {
@@ -370,6 +385,32 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
                 true => format!("dropped replication slot {}; the next run needs --resync\n", cdc.slot),
                 false => format!("replication slot {} did not exist\n", cdc.slot),
             });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Serve {
+            listen,
+            token_env,
+            token_file,
+            every,
+            allow_remote_plaintext,
+        } => {
+            let token = match (token_env, token_file) {
+                (Some(v), _) => syncforge_core::secret::SecretRef::Env(v.clone()),
+                (None, Some(f)) => syncforge_core::secret::SecretRef::File(f.clone()),
+                (None, None) => return Err(Error::config("serve needs --token-env or --token-file")),
+            }
+            .resolve()
+            .map_err(|e| Error::config(e.message))?;
+            serve::serve(
+                cfg,
+                log.clone(),
+                serve::Options {
+                    listen: *listen,
+                    every: *every,
+                    token,
+                    allow_remote_plaintext: *allow_remote_plaintext,
+                },
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { pipeline } => {
@@ -546,6 +587,12 @@ fn human_report(r: &RunReport) -> String {
         s.push_str(&format!("  error: {e}\n"));
     }
     s
+}
+
+fn dead_letter_json(r: &syncforge_state::DeadLetterRow) -> serde_json::Value {
+    json!({"id": r.id, "run": r.run, "stream": r.stream,
+           "key": serde_json::from_str::<serde_json::Value>(&r.key).unwrap_or_default(),
+           "reason": r.reason, "created_at": r.created_at})
 }
 
 fn run_json(r: &syncforge_state::RunRow) -> serde_json::Value {

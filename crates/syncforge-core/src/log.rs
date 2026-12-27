@@ -123,6 +123,24 @@ pub fn now_rfc3339() -> String {
     )
 }
 
+/// Seconds since the Unix epoch of a timestamp written by [`now_rfc3339`] (`YYYY-MM-DDTHH:MM:SS[.fff]Z`).
+pub fn rfc3339_to_unix(s: &str) -> Option<f64> {
+    let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, dd) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.splitn(3, ':');
+    let (h, mi) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
+    let sec: f64 = t.next()?.parse().ok()?;
+    // Hinnant's days-from-civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dd - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + h * 3600 + mi * 60) as f64 + sec)
+}
+
 /// Howard Hinnant's days-from-civil inverse.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -147,6 +165,14 @@ mod tests {
         assert_eq!(civil_from_days(20_819), (2027, 1, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(rfc3339_to_unix("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(rfc3339_to_unix("2024-02-29T01:02:03.500Z"), Some(1_709_168_523.5));
+        assert_eq!(rfc3339_to_unix("garbage"), None);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!((rfc3339_to_unix(&now_rfc3339()).unwrap() - now).abs() < 2.0);
     }
 
     #[test]

@@ -184,15 +184,24 @@ impl SqliteState {
     }
 
     pub fn runs(&self, pipeline: Option<&str>, limit: usize) -> Result<Vec<RunRow>> {
+        self.select_runs(pipeline, None, limit)
+    }
+
+    /// The latest run of `pipeline` that succeeded.
+    pub fn last_succeeded(&self, pipeline: &str) -> Result<Option<RunRow>> {
+        Ok(self.select_runs(Some(pipeline), Some("succeeded"), 1)?.pop())
+    }
+
+    fn select_runs(&self, pipeline: Option<&str>, status: Option<&str>, limit: usize) -> Result<Vec<RunRow>> {
         let mut st = self
             .conn
             .prepare(
                 "SELECT id, pipeline, mode, status, started_at, finished_at, stats, error FROM runs
-                 WHERE ?1 IS NULL OR pipeline = ?1 ORDER BY id DESC LIMIT ?2",
+                 WHERE (?1 IS NULL OR pipeline = ?1) AND (?3 IS NULL OR status = ?3) ORDER BY id DESC LIMIT ?2",
             )
             .map_err(db_err)?;
         let rows = st
-            .query_map(params![pipeline, limit as i64], |r| {
+            .query_map(params![pipeline, limit as i64, status], |r| {
                 let stats: Option<String> = r.get(6)?;
                 Ok(RunRow {
                     id: r.get(0)?,

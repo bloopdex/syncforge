@@ -109,10 +109,11 @@ and deletes always win ([bidirectional sync](docs/configuration.md#bidirectional
 |---|---|
 | [Configuration](docs/configuration.md) | Every field, default and validation rule |
 | [CLI](docs/cli.md) | Commands, options and exit codes |
+| [Management API](docs/api.md) | `syncforge serve`: run triggers, history and Prometheus metrics behind a token |
 | [Guarantees](docs/guarantees.md) | Promises, limits and recovery behavior |
 | [Connectors](docs/connectors.md) | Type mappings, privileges and per-database behavior |
 | [Security](docs/security.md) | Threat model and controls |
-| [Testing](docs/testing.md) | The test suite and the 24 failure scenarios |
+| [Testing](docs/testing.md) | The test suite and the 25 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
 | [Library and connectors](docs/sdk.md) | Embedding the engine, writing a connector, the contract suite |

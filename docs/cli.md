@@ -102,6 +102,17 @@ Checks a pipeline end to end without synchronizing anything, and prints one line
 It exits 1 if any check fails, and 0 otherwise, including with warnings. Like a run, it may create SyncForge's
 bookkeeping tables in the destination, never yours. The slot lag warning starts at 1 GiB of retained WAL.
 
+### `serve`
+
+```
+syncforge serve [--listen 127.0.0.1:7878] (--token-env VAR | --token-file PATH) [--every DURATION]
+                [--allow-remote-plaintext]
+```
+
+Serves the token-guarded management API: run history, run triggers, dead letters and Prometheus metrics. With
+`--every`, it also runs every pipeline on that schedule. See [the API reference](api.md). It refuses a
+non-loopback address unless `--allow-remote-plaintext` is given, and a token shorter than 16 characters (exit 2).
+
 ## Exit codes
 
 | Code | Meaning |

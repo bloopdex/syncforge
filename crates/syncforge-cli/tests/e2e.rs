@@ -1455,3 +1455,124 @@ pipelines:
         stderr(&o)
     );
 }
+
+/// A minimal HTTP/1.1 client: one request per connection. Returns the status code and body.
+fn http(port: u16, method: &str, path: &str, token: Option<&str>) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let code = resp.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = resp
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (code, body)
+}
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// F25: the management API — refuses to expose its token on the network, refuses requests without the token,
+/// starts runs that synchronize like `syncforge run`, and reports them in history and metrics.
+#[test]
+fn management_api_runs_reports_and_requires_its_token() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(&full_cfg(""));
+    let token = "test-token-0123456789abcdef";
+    let serve = |listen: &str, token: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_syncforge"));
+        c.arg("--config")
+            .arg(&cfg)
+            .args(["serve", "--listen", listen, "--token-env", "SF_API_TOKEN"])
+            .env("SF_API_TOKEN", token);
+        c
+    };
+    let o = serve("0.0.0.0:7979", token).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("refusing to serve on 0.0.0.0:7979"),
+        "{}",
+        stderr(&o)
+    );
+    let o = serve("127.0.0.1:7979", "short").output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("at least 16 characters"), "{}", stderr(&o));
+
+    let port = syncforge_testkit::free_port();
+    let _server = KillOnDrop(
+        serve(&format!("127.0.0.1:{port}"), token)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed().as_secs() < 30, "server did not start");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(http(port, "GET", "/healthz", None).0, 200);
+    assert_eq!(http(port, "GET", "/v1/pipelines", None).0, 401);
+    assert_eq!(
+        http(port, "GET", "/v1/pipelines", Some("test-token-0123456789abcdeX")).0,
+        401
+    );
+    assert_eq!(http(port, "GET", "/metrics", None).0, 401);
+    assert_eq!(http(port, "POST", "/v1/pipelines/nope/runs", Some(token)).0, 404);
+    assert_eq!(
+        http(port, "GET", "/v1/pipelines/orders/runs?limit=0", Some(token)).0,
+        400
+    );
+
+    let (code, body) = http(port, "POST", "/v1/pipelines/orders/runs", Some(token));
+    assert_eq!(code, 202, "{body}");
+    let runs = loop {
+        let (code, body) = http(port, "GET", "/v1/pipelines/orders/runs?limit=5", Some(token));
+        assert_eq!(code, 200, "{body}");
+        let runs: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if runs[0]["status"] == "succeeded" {
+            break runs;
+        }
+        assert!(runs[0]["status"] != "failed", "{runs}");
+        assert!(start.elapsed().as_secs() < 60, "run did not finish: {runs}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(runs[0]["stats"]["upserted"], 300, "{runs}");
+    env.assert_equal("orders");
+
+    let (code, body) = http(port, "GET", "/v1/pipelines", Some(token));
+    assert_eq!(code, 200);
+    let p: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p[0]["name"], "orders");
+    assert_eq!(p[0]["last_run"]["status"], "succeeded", "{p}");
+    let (code, metrics) = http(port, "GET", "/metrics", Some(token));
+    assert_eq!(code, 200);
+    for line in [
+        "syncforge_last_run_succeeded{pipeline=\"orders\"} 1",
+        "syncforge_last_run_rows{pipeline=\"orders\",kind=\"upserted\"} 300",
+        "syncforge_pipeline_running{pipeline=\"orders\"} 0",
+        "# TYPE syncforge_last_success_timestamp_seconds gauge",
+    ] {
+        assert!(metrics.contains(line), "{line} in\n{metrics}");
+    }
+    assert_eq!(
+        http(port, "GET", "/v1/pipelines/orders/dead-letters", Some(token)).1,
+        "[]"
+    );
+}

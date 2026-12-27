@@ -4,7 +4,8 @@ How SyncForge handles credentials, data and trust. To report a vulnerability, se
 
 ## Threat model
 
-SyncForge is a command-line process that you run on a host you control. It connects to databases you configure,
+SyncForge is a command-line process that you run on a host you control. `syncforge serve` adds one optional
+network listener, the management API, guarded by a token. It connects to databases you configure,
 using credentials you give it. In scope:
 
 - **Credential exposure:** through logs, errors, reports, the state store, process listings or the configuration
@@ -35,6 +36,7 @@ Out of scope: an attacker who controls the host, the configured databases, or th
 | Concurrency | One runner per pipeline (advisory or file lock), so two processes never interleave writes | `concurrent_runner_is_refused` |
 | Supply chain | `cargo deny` in CI denies every RustSec advisory, checks licenses against an allow list, and allows crates.io as the only source. `unsafe` code is forbidden in every crate (`unsafe_code = "forbid"`) | CI `supply-chain` job |
 | Auditability | Every run is recorded (start, end, status, counts, error). Dead letters record run, stream, key and reason. Reconciliation results are stored | `round_trips_and_history` |
+| Management API | `serve` requires a bearer token of at least 16 characters (from env or file, never logged) on every endpoint but `/healthz`, compared in constant time. It refuses non-loopback addresses unless `--allow-remote-plaintext` is given, because it has no TLS of its own; expose it through a TLS reverse proxy ([ADR-012](adr/012-management-api.md)) | `management_api_runs_reports_and_requires_its_token` |
 
 ## Operational guidance
 
@@ -49,7 +51,5 @@ Out of scope: an attacker who controls the host, the configured databases, or th
 
 ## Not yet provided (planned)
 
-- An authenticated remote management API: there is no network listener at all in v1 (planned for v4, with
-  authentication).
 - Secret-manager integrations (Vault, cloud KMS) beyond env/file references.
 - Signed release artifacts. Releases ship SHA-256 checksums.

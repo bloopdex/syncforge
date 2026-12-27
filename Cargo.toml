@@ -30,6 +30,8 @@ tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 rustls-native-certs = "0.8"
+# The management API (ADR-012): a small synchronous HTTP/1.1 server, matching the engine's thread model.
+tiny_http = "0.12"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

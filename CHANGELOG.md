@@ -12,6 +12,9 @@ options, exit codes, `--json` output fields) are the public interface.
   converge to the later commit, deletes always win, and pairing fills in rows only one side has.
 - `on_conflict: latest` (mode cdc, PostgreSQL 14+ destination with `track_commit_timestamp = on`): the most recent
   write wins by commit time. Losing changes are counted as `superseded` in run reports.
+- `syncforge serve`: a management API (ADR-012, docs/api.md). It shows run history and dead letters, starts runs,
+  exposes Prometheus metrics (`/metrics`) and can run every pipeline on a schedule (`--every`). It needs a bearer
+  token, and it listens on loopback unless `--allow-remote-plaintext` is given.
 
 ### Changed
 - CDC: when the change log has nothing more, the checkpoint moves to the server's flushed WAL, so the slot no
