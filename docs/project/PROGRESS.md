@@ -14,8 +14,8 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 ## Version roadmap
 | Version | Scope | Status |
 |---|---|---|
-| v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | in progress |
-| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, dead letters, schema evolution policy, HTTP destination, connector contract test suite, doctor | planned |
+| v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | **released 2026-12-27** (`v1.0.0` on `8823f85`; docs/release/1.0.0.md) |
+| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | planned |
 | v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | planned |
 | v4.0.0 | Bidirectional PG↔PG (origins + commit timestamps), conflict extensibility, management REST API, stable library API, config v2 + migration, packaging | planned |
 
@@ -23,8 +23,10 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 - 2026-12-27: Phase 0 research + probes done (docs/research/phase-0-research.md). Architecture drafted.
 - 2026-12-27: Engine, state store, PG source/destination, SQLite destination, CLI, 16-test E2E failure suite (commits 45ee257, e42683f).
 - 2026-12-27: Benchmark harness (`syncforge-bench`) and baseline. Finding P1 (quadratic text-key paging) fixed with server-side cursors: 1M text-key copy 95.1 s → 14.7 s, reconcile ~6% slower (docs/benchmarks.md).
+- 2026-12-27: Docs, CI (Linux+Windows with real PostgreSQL, MSRV, musl, cargo deny), release workflow; repo public. Independent pre-release review → D8–D14 fixed (`7a308dd`); their cost measured (docs/benchmarks.md).
+- 2026-12-27: **v1.0.0 released** — tag on `8823f85`, release run 52096624826, assets checksum-verified (docs/release/1.0.0.md). Next: v2.0.0.
 
-## Defects found (each has a regression test)
+## Defects found (regression test for each, except where stated)
 | # | Found by | Defect | Fix | Regression test |
 |---|---|---|---|---|
 | D1 | first PG round-trip test | A JSON `null` in a json/jsonb column was written as SQL NULL (`jsonb_populate_record` maps JSON null to SQL NULL) — silent data change | json/jsonb columns travel as JSON text and are cast with `(e->>col)::type` | `syncforge-postgres` `text_keys_page_in_bytewise_order_and_round_trip_every_type` (row 'B') |
