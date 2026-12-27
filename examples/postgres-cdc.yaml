@@ -1,0 +1,37 @@
+# Stream committed changes (inserts, updates, deletes) from a PostgreSQL publication, masking personal data and
+# refusing to overwrite rows someone edited in the destination:
+#   syncforge doctor --config postgres-cdc.yaml
+#   syncforge run --config postgres-cdc.yaml --every 30s
+# The source needs wal_level=logical, a role with REPLICATION, and:
+#   CREATE PUBLICATION crm_pub FOR TABLE public.customers, public.orders;
+# Stopping the pipeline for good: `syncforge drop-slot`, or the slot keeps WAL on the source.
+version: 1
+
+pipelines:
+  - name: crm
+    source:
+      kind: postgres
+      url: postgres://sync_cdc@crm-db.internal/crm
+      password_env: CRM_CDC_PASSWORD
+    destination:
+      kind: postgres
+      url: postgres://sync_writer@warehouse.internal/analytics
+      password_file: /run/secrets/warehouse_writer
+    mode: cdc
+    cdc:
+      publication: crm_pub
+    mask_key_file: /run/secrets/crm_mask_key # keyed hashes: equal emails still join, but cannot be guessed
+    streams:
+      - source: public.customers
+        destination: crm.customers
+        on_conflict: dead_letter # a row edited in the destination is kept and reported
+        transform:
+          filter:
+            - { column: region, in: [eu, uk] }
+          mask:
+            email: hash
+            phone: redact
+          rename:
+            full_name: name
+      - source: public.orders
+        destination: crm.orders

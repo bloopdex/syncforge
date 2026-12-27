@@ -85,7 +85,7 @@ or cross-table atomicity, is listed just as plainly in [docs/guarantees.md](docs
    syncforge history               # what ran, when, and what happened
    ```
 
-More examples, including incremental sync and SQLite destinations, are in [`examples/`](examples).
+More examples, including incremental sync, CDC with masking and conflict detection, and SQLite destinations, are in [`examples/`](examples).
 
 ## Modes
 

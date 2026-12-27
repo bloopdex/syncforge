@@ -6,6 +6,12 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-27
+
+Upgrading from 1.x: configuration files keep working unchanged, and the state store is migrated on open (after
+which 1.x refuses it, naming the version). Library users and connector authors: see "Changed" for the connector
+contract and `Engine` changes.
+
 ### Added
 - `mode: cdc` for PostgreSQL sources: a snapshot of every stream, then committed changes (inserts, updates,
   deletes, key changes) read from a logical replication slot with pgoutput. Whole source transactions are applied
@@ -82,5 +88,6 @@ First stable release.
 - `reconcile` reported soft-deleted source rows as missing.
 - Failing to re-take the run lock after a reconnect was final; it is now retried.
 
-[Unreleased]: https://github.com/bloopdex/syncforge/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/bloopdex/syncforge/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/bloopdex/syncforge/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/bloopdex/syncforge/releases/tag/v1.0.0
