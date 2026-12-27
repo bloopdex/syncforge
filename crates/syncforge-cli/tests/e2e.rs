@@ -277,6 +277,10 @@ fn incremental_picks_up_inserts_updates_and_soft_deletes() {
         env.pg.table_digest("src", q),
         env.pg.table_digest("dst", "SELECT * FROM orders")
     );
+    // Soft-deleted source rows are not expected in the destination.
+    let rec = ok(&syncforge(&cfg, &["--json", "reconcile"], None));
+    assert_eq!(rec["consistent"], true, "{rec}");
+    assert_eq!(rec["streams"][0]["matching"], 499);
 }
 
 /// H2 — the watermark race: a transaction that commits after a later-timestamped row was synchronized is missed
@@ -403,7 +407,7 @@ fn killed_connections_mid_run_still_converge() {
             .replace("batch_size: 100", "batch_size: 20")
             .replace("max_attempts: 4", "max_attempts: 30"),
     );
-    let child = Command::new(env!("CARGO_BIN_EXE_syncforge"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syncforge"))
         .args(["--json", "--config"])
         .arg(&cfg)
         .arg("run")
@@ -414,7 +418,9 @@ fn killed_connections_mid_run_still_converge() {
         .unwrap();
     let mut killer = env.pg.client("postgres");
     let mut killed = 0;
-    for _ in 0..40 {
+    // Keep killing until the child exits (startup can be slow under load), at most 40 rounds once it connected.
+    let mut rounds = 0;
+    while rounds < 40 && child.try_wait().unwrap().is_none() {
         std::thread::sleep(std::time::Duration::from_millis(15));
         killed += killer
             .query(
@@ -424,6 +430,7 @@ fn killed_connections_mid_run_still_converge() {
             )
             .unwrap()
             .len();
+        rounds += usize::from(killed > 0);
     }
     let out = child.wait_with_output().unwrap();
     let r = ok(&out);

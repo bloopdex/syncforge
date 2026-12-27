@@ -20,11 +20,29 @@ converted lossily.
 | `bytea` | Bytes | BLOB |
 | `date`, `time`, `timestamp`, `timestamptz` | ISO-8601 text (UTC for `timestamptz`) | TEXT or BLOB |
 | `uuid` | Uuid | TEXT or BLOB |
-| `json`, `jsonb` (JSON `null` stays distinct from SQL `NULL`) | Json | TEXT or BLOB |
+| `jsonb` (JSON `null` stays distinct from SQL `NULL`; numbers keep every digit) | Json | TEXT or BLOB |
+| `json` (exact text: key order, whitespace and duplicate keys are kept) | Other | TEXT or BLOB |
 | anything else (arrays, ranges, geometric, domains over them…) | Other (PostgreSQL text form) | TEXT or BLOB |
 
 Domains are mapped by their base type. PostgreSQL → PostgreSQL copies use the destination column's own type: a
 value that does not fit (too long, out of range, wrong enum label) is an *invalid record* (see `on_invalid`).
+
+**Destination column types (PostgreSQL).** A destination column must have the source column's canonical type
+(an integer may also go into `numeric`), and must not silently change values. Before anything is written, these
+are refused, naming the column and both types:
+
+| Source | Refused destination |
+|---|---|
+| `numeric(p,s)` | `numeric(p2,s2)` with `s2 < s` or fewer integer digits (`p2 - s2 < p - s`) |
+| unconstrained `numeric` | any constrained `numeric(p,s)` (an unconstrained one accepts everything) |
+| `double precision` | `real` |
+| `time`/`timestamp`/`timestamptz` (precision *n*, default 6) | the same type with less precision |
+| anything but the same `char(n)` | `char(n)` (it pads with spaces) |
+| `json` | `jsonb`, and the reverse (one keeps exact text, the other normalizes it) |
+| any type | a type with another canonical type (e.g. `bigint` → `text`); "other" types must match exactly |
+
+Narrowing that PostgreSQL itself rejects (too-long `varchar(n)`, integer overflow) is allowed: those rows fail
+loudly as invalid records.
 
 **Key order.** Keys are compared bytewise: text keys `COLLATE "C"` in PostgreSQL, `BINARY` in SQLite. Every
 connector therefore agrees on order whatever the database collation. JSON and "other" types cannot be keys.
@@ -61,11 +79,14 @@ connector therefore agrees on order whatever the database collation. JSON and "o
   GRANT SELECT, INSERT, UPDATE, DELETE ON syncforge.checkpoints TO sync_writer;
   ```
 
-- **Writes:** set-based `INSERT … ON CONFLICT (key) DO UPDATE … WHERE (row) IS DISTINCT FROM (new row)` and
-  `DELETE … USING`, with the checkpoint upsert, in one transaction per batch. Rows that did not change are not
-  rewritten, so `UPDATE` triggers and replication only see real changes.
+- **Writes:** set-based `INSERT … ON CONFLICT (key) DO UPDATE … WHERE` *(the row's text forms differ, compared
+  `COLLATE "C"`)*, and `DELETE … USING`, with the checkpoint upsert, in one transaction per batch. Rows that did
+  not change are not rewritten, so `UPDATE` triggers and replication only see real changes. Comparing text forms
+  means a case-only change in a `citext` column, or a reordered `json` value, is still applied.
 - **Run lock:** `pg_try_advisory_lock(1600082758, hashtext(pipeline))`, held for the session and re-taken after
-  every reconnect. If another process took it in between, the run stops instead of writing.
+  every reconnect. If it is held when re-taking it (the server may not have noticed our dropped session yet, or
+  another process took it in between), the attempt is retried like a connection error; nothing is written
+  without the lock.
 - **Table checks:** see [configuration](configuration.md#destination-table-requirements).
 
 ## SQLite destination
@@ -78,3 +99,6 @@ connector therefore agrees on order whatever the database collation. JSON and "o
   process exits (including crashes).
 - Columns whose affinity would change values are refused before anything is written, e.g. a decimal into a `REAL`
   or `NUMERIC` column, where SQLite would round it. The error names the column and the fix (declare it `TEXT`).
+- Key columns must order and compare exactly like the source's: decimal keys are refused (SQLite would order them
+  as text), and so are unique indexes with a non-`BINARY` collation on a key column. A primary key without a
+  unique index is accepted only when it is a single `INTEGER` column (the rowid).

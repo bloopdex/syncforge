@@ -84,16 +84,30 @@ impl PgSource {
             .collect()
     }
 
-    /// Rows with key > `after`, in canonical key order.
-    fn key_page(&mut self, ident: &str, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<TextRow>> {
+    /// Rows with key > `after`, in canonical key order; soft-deleted rows only when `with_deleted`.
+    fn key_page(
+        &mut self,
+        ident: &str,
+        b: &StreamBinding,
+        after: Option<&Key>,
+        limit: usize,
+        with_deleted: bool,
+    ) -> Result<Vec<TextRow>> {
         let t = self.table(b)?;
         let keys = Self::key_exprs(b, "t").join(", ");
-        let mut sql = format!("SELECT {} FROM {} t", Self::select_list(b, &t), t.info.qualified);
+        let mut sql = format!(
+            "SELECT {} FROM {} t WHERE true",
+            Self::select_list(b, &t),
+            t.info.qualified
+        );
+        if let (false, Some(predicate)) = (with_deleted, &t.soft_delete) {
+            sql.push_str(&format!(" AND NOT ({predicate})"));
+        }
         if let Some(k) = after {
             let mut obj = Map::new();
             Self::key_object(b, k, &mut obj);
             sql.push_str(&format!(
-                " WHERE ({keys}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, {}::jsonb) r)",
+                " AND ({keys}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, {}::jsonb) r)",
                 Self::key_exprs(b, "r").join(", "),
                 t.info.qualified,
                 quote_literal(&serde_json::Value::Object(obj).to_string())
@@ -242,7 +256,7 @@ impl Source for PgSource {
         let rows = match mode {
             Mode::Full => {
                 let after = key_from_position(b, from.get("after"))?;
-                self.key_page("copy", b, after.as_ref(), limit)?
+                self.key_page("copy", b, after.as_ref(), limit, true)?
             }
             Mode::Incremental => {
                 let cur = t
@@ -331,7 +345,7 @@ impl Source for PgSource {
     }
 
     fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {
-        let rows = self.key_page("scan", b, after, limit)?;
+        let rows = self.key_page("scan", b, after, limit, false)?;
         let records = Self::records(b, &rows)?;
         if let Some(last) = records.last() {
             self.conn.stopped_at(last.key(&b.schema).to_json().to_string());

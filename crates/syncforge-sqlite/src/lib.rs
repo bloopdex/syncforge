@@ -191,15 +191,24 @@ fn unique_keys(c: &Connection, table: &str, ctx: &str) -> Result<Vec<Vec<String>
             continue;
         }
         let mut st = c
-            .prepare(&format!("PRAGMA index_info({})", quote_ident(&name)))
+            .prepare(&format!("PRAGMA index_xinfo({})", quote_ident(&name)))
             .map_err(|e| sq_error(e, ctx))?;
-        let cols: Vec<Option<String>> = st
-            .query_map([], |r| r.get(2))
+        // (column name, collation, is a key column); auxiliary rowid entries have key = 0.
+        let cols: Vec<(Option<String>, Option<String>, bool)> = st
+            .query_map([], |r| Ok((r.get(2)?, r.get(4)?, r.get::<_, i64>(5)? != 0)))
             .map_err(|e| sq_error(e, ctx))?
             .collect::<rusqlite::Result<_>>()
             .map_err(|e| sq_error(e, ctx))?;
+        let cols: Vec<_> = cols.into_iter().filter(|c| c.2).collect();
+        // A non-binary collation (NOCASE, RTRIM) would merge keys the source keeps apart: not a usable key.
+        if cols
+            .iter()
+            .any(|c| !c.1.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("BINARY")))
+        {
+            continue;
+        }
         // Expression indexes have NULL column names.
-        if let Some(cols) = cols.into_iter().collect::<Option<Vec<_>>>() {
+        if let Some(cols) = cols.into_iter().map(|c| c.0).collect::<Option<Vec<_>>>() {
             keys.push(cols);
         }
     }
@@ -278,10 +287,26 @@ impl Destination for SqliteDestination {
                 }
             }
             let key = b.schema.key_names();
+            if let Some(&i) = b
+                .schema
+                .key
+                .iter()
+                .find(|&&i| b.schema.columns[i].ty == LogicalType::Decimal)
+            {
+                return Err(Error::schema(format!(
+                    "{at}: key column {} is a decimal, which SQLite can only store as text, ordered differently from numbers",
+                    b.schema.columns[i].name
+                ))
+                .with_hint("use another key, or a PostgreSQL destination"));
+            }
             let mut uniques = unique_keys(c, name, &ctx)?;
-            let mut pk: Vec<(i64, String)> = cols.iter().filter(|c| c.4 > 0).map(|c| (c.4, c.0.clone())).collect();
-            pk.sort();
-            uniques.push(pk.into_iter().map(|(_, n)| n).collect());
+            // An INTEGER PRIMARY KEY is the rowid and has no index entry; other primary keys appear in index_list.
+            let pk: Vec<&ColumnRow> = cols.iter().filter(|c| c.4 > 0).collect();
+            if let [only] = pk.as_slice()
+                && affinity(&only.1) == Affinity::Integer
+            {
+                uniques.push(vec![only.0.clone()]);
+            }
             if !uniques
                 .iter()
                 .any(|u| u.len() == key.len() && key.iter().all(|k| u.iter().any(|c| c == k)))
@@ -363,7 +388,11 @@ impl Destination for SqliteDestination {
             "DO NOTHING".to_string()
         } else {
             let set: Vec<String> = non_key.iter().map(|c| format!("{c} = excluded.{c}")).collect();
-            let cur: Vec<String> = non_key.iter().map(|c| format!("{}.{c}", t.quoted)).collect();
+            // BINARY: a NOCASE or RTRIM column would call a real change "equal" and skip it.
+            let cur: Vec<String> = non_key
+                .iter()
+                .map(|c| format!("{}.{c} COLLATE BINARY", t.quoted))
+                .collect();
             let new: Vec<String> = non_key.iter().map(|c| format!("excluded.{c}")).collect();
             format!(
                 "DO UPDATE SET {} WHERE ({}) IS NOT ({})",

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -17,7 +17,7 @@ syncforge-postgres = { path = "crates/syncforge-postgres" }
 syncforge-sqlite = { path = "crates/syncforge-sqlite" }
 syncforge-testkit = { path = "crates/syncforge-testkit" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Lab-proven (Vaultline ADR-010): duplicate YAML keys rejected, line/column spans in errors.
 noyalib = "=0.0.53"
 blake3 = "1"

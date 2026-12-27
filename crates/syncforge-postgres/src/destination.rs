@@ -10,7 +10,7 @@ use serde_json::Map;
 use std::collections::HashMap;
 use syncforge_core::config::Endpoint;
 use syncforge_core::connector::{ApplyStats, Capabilities, Destination, Position, StreamBinding};
-use syncforge_core::model::{Change, Key, LogicalType, Op, Record, Value, value_to_json};
+use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Value, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result, failpoint, segments};
 
 /// Advisory-lock class for pipeline run locks (arbitrary constant; the second key is the pipeline name's hash).
@@ -58,12 +58,16 @@ impl PgDestination {
     }
 
     /// Connects on demand. A new connection re-takes the run lock: if another runner took it while we were
-    /// disconnected, this runner stops (`Locked`) instead of writing concurrently.
+    /// disconnected, this runner stops instead of writing concurrently. That refusal is retried as a connection
+    /// error, because the server may still hold the lock for our own dropped connection until it notices.
     fn client(&mut self) -> Result<&mut Client> {
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
             let mut c = connect(&self.ep, false)?;
             if let Some(p) = &self.locked {
-                try_lock(&mut c, p, &self.ctx())?;
+                try_lock(&mut c, p, &self.ctx()).map_err(|mut e| {
+                    e.kind = ErrorKind::Connection;
+                    e
+                })?;
             }
             self.client = Some(c);
         }
@@ -106,8 +110,48 @@ fn try_lock(c: &mut Client, pipeline: &str, ctx: &str) -> Result<()> {
     }
 }
 
+/// Why the destination column would silently alter source values, if it would. Narrowing that PostgreSQL
+/// rejects (overflow, too-long text) is not listed: those rows fail loudly and are dead-lettered.
+fn lossy(src: &Column, dst: &Column) -> Option<&'static str> {
+    use LogicalType as T;
+    // Type modifiers from the format_type() display: numeric(10,2) -> [10, 2], timestamp(3) ... -> [3].
+    let mods = |t: &str| -> Vec<i64> {
+        t.split_once('(')
+            .and_then(|(_, r)| r.split_once(')'))
+            .map(|(m, _)| m.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    };
+    let (s, d) = (mods(&src.native_type), mods(&dst.native_type));
+    let numeric = |m: &[i64]| match m {
+        [p] => Some((*p, 0)),
+        [p, s] => Some((*p, *s)),
+        _ => None,
+    };
+    match (&src.ty, &dst.ty) {
+        (T::Int, T::Decimal) => None,
+        (T::Float, T::Float) => {
+            (dst.native_type == "real" && src.native_type != "real").then_some("real rounds double precision values")
+        }
+        (T::Decimal, T::Decimal) => match (numeric(&s), numeric(&d)) {
+            (_, None) => None,
+            (None, Some(_)) => Some("a constrained numeric rounds values of an unconstrained one"),
+            (Some((sp, ss)), Some((dp, ds))) => (ds < ss || dp - ds < sp - ss)
+                .then_some("the destination numeric has a smaller scale or fewer integer digits"),
+        },
+        (T::Time, T::Time) | (T::Timestamp, T::Timestamp) | (T::TimestampTz, T::TimestampTz) => {
+            (d.first().unwrap_or(&6) < s.first().unwrap_or(&6))
+                .then_some("the destination rounds fractional seconds to fewer digits")
+        }
+        (T::Text, T::Text) => (dst.native_type.starts_with("character(") && src.native_type != dst.native_type)
+            .then_some("character(n) pads values with spaces"),
+        (a, b) if a != b => Some("the types differ"),
+        _ => None,
+    }
+}
+
 /// One JSON array element per change. json/jsonb destination columns carry the value's JSON *text* (read back with
-/// `(e->>col)::jsonb`), because `jsonb_populate_record` would turn a JSON `null` into SQL NULL.
+/// `(e->>col)::jsonb`), because `jsonb_populate_record` would turn a JSON `null` into SQL NULL, and so that json
+/// keeps its exact text.
 fn payload(b: &StreamBinding, json_cols: &[Option<String>], changes: &[Change], key_only: bool) -> String {
     let rows: Vec<serde_json::Value> = changes
         .iter()
@@ -182,7 +226,15 @@ impl Destination for PgDestination {
                 if d.generated {
                     return Err(Error::schema(format!("{at}: column {} is generated", col.name)));
                 }
-                json_native.push((d.column.ty == LogicalType::Json).then(|| d.column.native_type.clone()));
+                if let Some(why) = lossy(col, &d.column) {
+                    return Err(Error::schema(format!(
+                        "{at}: column {} is {} but the source's is {}: {why}",
+                        col.name, d.column.native_type, col.native_type
+                    ))
+                    .with_hint("give the destination column the source's type, or a wider one (docs/connectors.md)"));
+                }
+                let json_like = d.column.ty == LogicalType::Json || d.column.native_type == "json";
+                json_native.push(json_like.then(|| d.column.native_type.clone()));
                 types.push(d.column.ty.clone());
             }
             let key = b.schema.key_names();
@@ -267,8 +319,16 @@ impl Destination for PgDestination {
                 "DO NOTHING".to_string()
             } else {
                 let set: Vec<String> = non_key.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
-                let cur: Vec<String> = non_key.iter().map(|c| format!("{tbl}.{c}")).collect();
-                let new: Vec<String> = non_key.iter().map(|c| format!("EXCLUDED.{c}")).collect();
+                // Compare exact text forms under a binary collation: `json` has no equality operator, and citext or
+                // case-insensitive collations would call a real change "equal" and skip it.
+                let cur: Vec<String> = non_key
+                    .iter()
+                    .map(|c| format!("({tbl}.{c})::text COLLATE \"C\""))
+                    .collect();
+                let new: Vec<String> = non_key
+                    .iter()
+                    .map(|c| format!("(EXCLUDED.{c})::text COLLATE \"C\""))
+                    .collect();
                 format!(
                     "DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})",
                     set.join(", "),

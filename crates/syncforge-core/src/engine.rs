@@ -246,9 +246,10 @@ impl Engine<'_> {
             (Some(d), s) => {
                 if s.as_ref() != Some(&d) {
                     stats.recovered_checkpoints += 1;
+                    // Positions hold key and cursor values (possibly personal data): never logged.
                     log.warn(
                         "state store checkpoint differs from the destination's; using the destination's",
-                        &[("destination_checkpoint", d.0.clone())],
+                        &[],
                     );
                     self.state.save_checkpoint(&p.name, scope, &d, 0)?;
                 }
@@ -392,6 +393,22 @@ impl Engine<'_> {
                 self.destination.scan(b, after.as_ref(), page)
             })?;
             let last_page = dest_page.len() < page;
+            // The merge below deletes every destination key it does not find at the source, so a destination that
+            // orders keys differently would turn live rows into deletes. Refuse instead (fail closed).
+            let mut prev = after.clone();
+            for row in &dest_page {
+                let k = row.key(&b.schema);
+                if prev.as_ref().is_some_and(|p| p.cmp_canonical(&k) != Ordering::Less) {
+                    return Err(Error::schema(format!(
+                        "destination {} returned keys out of canonical order; refusing to delete anything",
+                        b.scope()
+                    ))
+                    .with_hint(
+                        "the destination key columns must have the same types as the source's (docs/connectors.md)",
+                    ));
+                }
+                prev = Some(k);
+            }
             let Some(hi) = dest_page.last().map(|r| r.key(&b.schema)) else {
                 let done = Position(json!({"phase": "complete", "epoch": epoch}));
                 self.commit(run, b, &[], committed, &done, log, stats)?;
@@ -465,10 +482,7 @@ impl Engine<'_> {
         // The destination holds the truth for transactional destinations; a failure here is repaired next run.
         self.state.save_checkpoint(&self.pipeline.name, b.scope(), next, run)?;
         failpoint::hit("after_state")?;
-        log.debug(
-            "batch committed",
-            &[("changes", changes.len().into()), ("checkpoint", next.0.clone())],
-        );
+        log.debug("batch committed", &[("changes", changes.len().into())]);
         Ok(())
     }
 
@@ -566,5 +580,172 @@ pub fn key_from_position(b: &StreamBinding, v: Option<&serde_json::Value>) -> Re
             .map(Some)
             .map_err(|_| malformed_checkpoint(b, "key")),
         Some(_) => Err(malformed_checkpoint(b, "key")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Mode, StreamConfig};
+    use crate::connector::{Capabilities, ReadBatch};
+    use crate::log::{Format, Level};
+    use crate::model::{Column, LogicalType, Record, Schema, Value};
+    use crate::state::MemoryState;
+    use std::collections::BTreeMap;
+
+    fn rec(id: i64) -> Record {
+        Record {
+            values: vec![Value::Int(id)],
+        }
+    }
+
+    fn id(r: &Record) -> i64 {
+        match r.values[0] {
+            Value::Int(i) => i,
+            _ => unreachable!(),
+        }
+    }
+
+    fn after(k: Option<&Key>) -> i64 {
+        k.map(|k| match k.0[0] {
+            Value::Int(i) => i,
+            _ => unreachable!(),
+        })
+        .unwrap_or(i64::MIN)
+    }
+
+    struct Src(Vec<i64>);
+
+    impl Source for Src {
+        fn discover(&mut self, _: &StreamConfig, _: Mode) -> Result<Schema> {
+            Ok(Schema {
+                columns: vec![Column {
+                    name: "id".into(),
+                    ty: LogicalType::Int,
+                    nullable: false,
+                    native_type: "bigint".into(),
+                }],
+                key: vec![0],
+            })
+        }
+        fn read(&mut self, b: &StreamBinding, _: Mode, from: &Position, limit: usize) -> Result<ReadBatch> {
+            let k = key_from_position(b, from.get("after"))?;
+            let rows = self.scan(b, k.as_ref(), limit)?;
+            let next = match rows.last() {
+                Some(r) => Position(json!({"after": [id(r)]})),
+                None => from.clone(),
+            };
+            Ok(ReadBatch {
+                exhausted: rows.len() < limit,
+                changes: rows
+                    .into_iter()
+                    .map(|record| Change {
+                        stream: b.index,
+                        op: Op::Upsert,
+                        record,
+                    })
+                    .collect(),
+                next,
+            })
+        }
+        fn scan(&mut self, _: &StreamBinding, a: Option<&Key>, limit: usize) -> Result<Vec<Record>> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|&&i| i > after(a))
+                .take(limit)
+                .map(|&i| rec(i))
+                .collect())
+        }
+    }
+
+    /// A destination whose scan orders integer keys as text ("10" < "9"), like a key column of another type.
+    #[derive(Default)]
+    struct TextOrderedDst {
+        rows: BTreeMap<i64, Record>,
+        checkpoint: Option<Position>,
+    }
+
+    impl Destination for TextOrderedDst {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                transactional: true,
+                idempotent: true,
+                exclusive_lock: true,
+            }
+        }
+        fn lock(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn prepare(&mut self, _: &str, _: &[StreamBinding]) -> Result<()> {
+            Ok(())
+        }
+        fn read_checkpoint(&mut self, _: &str, _: &str) -> Result<Option<Position>> {
+            Ok(self.checkpoint.clone())
+        }
+        fn apply(&mut self, _: &str, _: &str, _: &StreamBinding, ch: &[Change], cp: &Position) -> Result<ApplyStats> {
+            for c in ch {
+                match c.op {
+                    Op::Upsert => self.rows.insert(id(&c.record), c.record.clone()),
+                    Op::Delete => self.rows.remove(&id(&c.record)),
+                };
+            }
+            self.checkpoint = Some(cp.clone());
+            Ok(ApplyStats::default())
+        }
+        fn clear_checkpoint(&mut self, _: &str, _: &str) -> Result<()> {
+            self.checkpoint = None;
+            Ok(())
+        }
+        fn scan(&mut self, _: &StreamBinding, a: Option<&Key>, limit: usize) -> Result<Vec<Record>> {
+            let mut keys: Vec<i64> = self.rows.keys().copied().collect();
+            keys.sort_by_key(|k| k.to_string());
+            let from = after(a).to_string();
+            Ok(keys
+                .into_iter()
+                .filter(|k| a.is_none() || k.to_string() > from)
+                .take(limit)
+                .map(rec)
+                .collect())
+        }
+    }
+
+    /// The delete sweep must never trust a destination's key order: a destination that orders keys differently
+    /// would otherwise make live rows look missing at the source, and delete them.
+    #[test]
+    fn sweep_refuses_a_destination_that_orders_keys_differently() {
+        let cfg = crate::config::parse(
+            "version: 1
+pipelines:
+  - name: p
+    source: { kind: postgres, url: \"postgres://u@h/db\", tls: disable }
+    destination: { kind: sqlite, path: d.db }
+    mode: full
+    batch_size: 5
+    retry: { max_attempts: 1 }
+    streams:
+      - { source: t, delete_missing: true }
+",
+            std::path::Path::new("t.yaml"),
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let ids: Vec<i64> = (1..=12).collect();
+        let mut src = Src(ids.clone());
+        let mut dst = TextOrderedDst::default();
+        let mut state = MemoryState::default();
+        let report = Engine {
+            pipeline: &cfg.pipelines[0],
+            source: &mut src,
+            destination: &mut dst,
+            state: &mut state,
+            log: Logger::new(Format::Text, Level::Error),
+        }
+        .run(RunOptions::default())
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Failed);
+        let err = report.streams[0].error.clone().unwrap_or_default();
+        assert!(err.contains("out of canonical order"), "{err}");
+        assert_eq!(dst.rows.keys().copied().collect::<Vec<_>>(), ids, "no row was deleted");
     }
 }

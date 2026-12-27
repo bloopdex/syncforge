@@ -368,3 +368,77 @@ fn boolean_soft_delete_flag_deletes_only_true_rows() {
         .collect();
     assert_eq!(ops, vec![(1, Op::Upsert), (2, Op::Delete), (3, Op::Upsert)]);
 }
+
+/// The skip-unchanged guard compares exact text forms: a `json` column (no equality operator) works, a change only
+/// visible in the text (json key order, numeric scale) is applied, and an identical replay still writes nothing.
+#[test]
+fn changes_visible_only_in_text_form_are_applied() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("src");
+    pg.create_database("dst");
+    let ddl = "CREATE TABLE t (id int PRIMARY KEY, j json, jb jsonb, n numeric, s text);";
+    pg.exec("src", ddl);
+    pg.exec("dst", ddl);
+    pg.exec(
+        "src",
+        r#"INSERT INTO t VALUES (1, '{"a": 1, "b": 2}', '{"x": 1}', 1.5, 'Bob')"#,
+    );
+    let mut src = PgSource::new(ep(&pg, "src"));
+    let b = bind(&mut src, stream("t"), Mode::Full);
+    let mut dst = PgDestination::new(ep(&pg, "dst"));
+    dst.lock("p").unwrap();
+    dst.prepare("p", std::slice::from_ref(&b)).unwrap();
+    let mut copy = |dst: &mut PgDestination| {
+        let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
+        dst.apply("p", b.scope(), &b, &batch.changes, &batch.next).unwrap()
+    };
+    copy(&mut dst);
+    pg.exec(
+        "src",
+        r#"UPDATE t SET j = '{"b": 2,  "a": 1, "a": 3}', n = 1.50,
+             jb = '{"big": 12345678901234567890123, "frac": 0.12345678901234567890}'"#,
+    );
+    assert_eq!(copy(&mut dst).upserted, 1);
+    assert_eq!(
+        pg.table_digest("src", "SELECT * FROM t"),
+        pg.table_digest("dst", "SELECT * FROM t")
+    );
+    assert_eq!(copy(&mut dst).upserted, 0, "an identical replay writes nothing");
+}
+
+#[test]
+fn destination_columns_that_would_alter_values_are_refused() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("src");
+    pg.create_database("dst");
+    pg.exec(
+        "src",
+        "CREATE TABLE t (id int PRIMARY KEY, n numeric(12,4), f float8, ts timestamp(6), c text, j json, k bigint);",
+    );
+    let mut src = PgSource::new(ep(&pg, "src"));
+    let b = bind(&mut src, stream("t"), Mode::Full);
+    let ok = "id int PRIMARY KEY, n numeric(12,4), f float8, ts timestamp, c text, j json, k bigint";
+    let cases = [
+        (ok.replace("n numeric(12,4)", "n numeric(12,2)"), "smaller scale"),
+        (ok.replace("n numeric(12,4)", "n numeric(10,4)"), "fewer integer digits"),
+        (ok.replace("f float8", "f real"), "real rounds"),
+        (ok.replace("ts timestamp", "ts timestamp(3)"), "fractional seconds"),
+        (ok.replace("c text", "c char(10)"), "pads"),
+        (ok.replace("j json", "j jsonb"), "types differ"),
+        (ok.replace("k bigint", "k text"), "types differ"),
+    ];
+    for (i, (cols, why)) in cases.iter().enumerate() {
+        pg.exec("dst", &format!("DROP TABLE IF EXISTS t; CREATE TABLE t ({cols});"));
+        let mut dst = PgDestination::new(ep(&pg, "dst"));
+        dst.lock(&format!("p{i}")).unwrap();
+        let e = dst.prepare("p", std::slice::from_ref(&b)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Schema, "{cols}");
+        assert!(e.message.contains(why), "{cols}: {e}");
+    }
+    // Same or wider types are accepted.
+    let wider = "id bigint PRIMARY KEY, n numeric, f float8, ts timestamp(6), c varchar, j json, k numeric(20)";
+    pg.exec("dst", &format!("DROP TABLE t; CREATE TABLE t ({wider});"));
+    let mut dst = PgDestination::new(ep(&pg, "dst"));
+    dst.lock("p").unwrap();
+    dst.prepare("p", std::slice::from_ref(&b)).unwrap();
+}

@@ -138,7 +138,8 @@ pub(crate) fn logical_type(typname: &str, typcategory: &str, typtype: &str, disp
         "timestamp" => LogicalType::Timestamp,
         "timestamptz" => LogicalType::TimestampTz,
         "uuid" => LogicalType::Uuid,
-        "json" | "jsonb" => LogicalType::Json,
+        // json keeps its exact text (key order, whitespace, duplicate keys); only jsonb is normalized.
+        "jsonb" => LogicalType::Json,
         _ if typtype == "e" => LogicalType::Text,
         _ => {
             let _ = typcategory;

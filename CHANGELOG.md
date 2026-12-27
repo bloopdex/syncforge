@@ -30,7 +30,7 @@ First stable release.
 - Test suite with real PostgreSQL clusters and crash/fault injection covering 18 failure scenarios;
   benchmark harness.
 
-### Fixed during development (each with a regression test)
+### Fixed during development (regression tests listed in docs/project/PROGRESS.md)
 - JSON `null` in json/jsonb columns was written as SQL `NULL`.
 - Run-level failures were missing from the log.
 - Text-key copies were quadratic (one sort per page); now one sort per run (6.5× faster at 1M rows).
@@ -39,6 +39,15 @@ First stable release.
 - Rejected values appeared in PostgreSQL data-error messages (logs, dead letters); now redacted.
 - A boolean soft-delete flag set to `false` deleted the row.
 - A destination role without `CREATE` on the database could not run even with the bookkeeping table in place.
+- The full-mode delete sweep trusted the destination's key order: a destination ordering keys differently
+  (SQLite decimal keys, `NOCASE` indexes) could have rows deleted. The sweep now verifies order and refuses.
+- Checkpoint key and cursor values were written to logs.
+- `json` columns lost key order and whitespace; `jsonb` numbers lost digits beyond 64-bit floats.
+- `json` destination columns failed every batch; case-only changes in `citext`/`NOCASE` columns were skipped.
+- Narrower PostgreSQL destination columns (scale, precision, `real`, `char(n)`) silently rounded or padded
+  values; they are now refused before anything is written.
+- `reconcile` reported soft-deleted source rows as missing.
+- Failing to re-take the run lock after a reconnect was final; it is now retried.
 
 [Unreleased]: https://github.com/bloopdex/syncforge/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/bloopdex/syncforge/releases/tag/v1.0.0

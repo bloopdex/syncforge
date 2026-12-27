@@ -80,7 +80,8 @@ Other behavior with dedicated tests:
 | Where | OS | PostgreSQL |
 |---|---|---|
 | Development | Windows 11 x86_64 | 18.7 (portable binaries) |
-| CI | see `.github/workflows/ci.yml` | the runner's preinstalled PostgreSQL |
+| CI (ubuntu-latest) | Ubuntu x86_64 | 18.7 (runner preinstalled) — 62 passed, 0 skipped (run 52092638003) |
+| CI (windows-latest) | Windows Server x86_64 | 17.12 (runner preinstalled) — 62 passed, 0 skipped (run 52092638003) |
 
 ## Defects found by these tests
 

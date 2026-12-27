@@ -177,3 +177,53 @@ fn missing_database_is_not_created() {
     assert_eq!(d.prepare("p", &[b]).unwrap_err().kind, ErrorKind::Schema);
     assert!(!p.exists());
 }
+
+/// Keys whose SQLite order or equality differs from the canonical one are refused: decimal keys (stored as text,
+/// ordered as text) and keys under a non-binary collation (NOCASE would merge 'a' and 'A'). Binary text keys work
+/// with and without rowid.
+#[test]
+fn keys_must_order_and_compare_like_the_source() {
+    let (_d, p) = setup(
+        "CREATE TABLE dec (id TEXT PRIMARY KEY, v TEXT);
+         CREATE TABLE nocase (id TEXT PRIMARY KEY COLLATE NOCASE, v TEXT);
+         CREATE TABLE plain (id TEXT PRIMARY KEY, v TEXT);
+         CREATE TABLE norowid (id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+         CREATE TABLE ints (id INTEGER PRIMARY KEY, v TEXT);",
+    );
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    let b = |t: &str, ty: LogicalType| binding(t, vec![col("id", ty, false), col("v", LogicalType::Text, true)]);
+    let e = d.prepare("p", &[b("dec", LogicalType::Decimal)]).unwrap_err();
+    assert!(e.message.contains("decimal"), "{e}");
+    let e = d.prepare("p", &[b("nocase", LogicalType::Text)]).unwrap_err();
+    assert!(e.message.contains("no primary key or unique index"), "{e}");
+    d.prepare("p", &[b("plain", LogicalType::Text)]).unwrap();
+    d.prepare("p", &[b("norowid", LogicalType::Text)]).unwrap();
+    d.prepare("p", &[b("ints", LogicalType::Int)]).unwrap();
+}
+
+/// A NOCASE column must not hide a case-only change from the skip-unchanged guard.
+#[test]
+fn case_only_change_in_a_nocase_column_is_applied() {
+    let (_d, p) = setup("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT COLLATE NOCASE)");
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    let b = binding(
+        "t",
+        vec![col("id", LogicalType::Int, false), col("v", LogicalType::Text, true)],
+    );
+    d.prepare("p", std::slice::from_ref(&b)).unwrap();
+    for v in ["Bob", "bob"] {
+        d.apply(
+            "p",
+            "t",
+            &b,
+            &[up(vec![Value::Int(1), Value::Text(v.into())])],
+            &Position::start(),
+        )
+        .unwrap();
+    }
+    let v: String = Connection::open(&p)
+        .unwrap()
+        .query_row("SELECT v FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, "bob");
+}
