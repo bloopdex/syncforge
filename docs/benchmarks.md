@@ -174,7 +174,7 @@ so the concurrent case also competes for the same server.
 | 4 tables, 4 pipelines in series | 6.5–7.8 s | 4.01 / 4.21 s | 13.57 / 12.67 s |
 | 4 tables, one 4-stream pipeline | 8.5–10.2 s | 4.00 / 4.18 s | 12.52 / 12.21 s |
 | 4 tables, 4 pipelines on 4 threads | 1.98–2.48 s | 1.67 / 1.69 s | 6.69 / 6.41 s |
-| 4 tables, one pipeline with `parallelism: 4` (built, ADR-010) | 2.15 / 1.93 s (same bench run, sequential pipeline: 8.47 / 8.72 s) | not run yet | not run yet |
+| 4 tables, one pipeline with `parallelism: 4` (built, ADR-010) | 2.15 / 1.93 s (same bench run, sequential pipeline: 8.47 / 8.72 s) | 1.72 / 1.70 s (same run, sequential: 8.05* / 4.07 s; series 4.18 / 4.10 s) | 5.72 / 5.41 s (same run, sequential: 11.39 / 11.91 s) |
 
 - **Concurrent streams pay off:** 3.3–3.5× locally, 2.4× on the 4-CPU Linux runner, 2.0× on the Windows runner,
   with source and destination on the same server.
@@ -190,3 +190,6 @@ so the concurrent case also competes for the same server.
 Decision: v3.0.0 builds concurrent streams (`parallelism` per pipeline, each worker with its own source and
 destination sessions; ADR-010) and measures partitioned snapshots of one large table before building them. Built:
 the `headroom_4_streams_parallelism_4` row above is the engine itself, about 4× the sequential pipeline locally.
+On the runners (`bench` run [52115092514](https://github.com/bloopdex/syncforge/actions/runs/52115092514), on
+`2791ed2`): about 2.4× on Linux and 2.1× on Windows. *One Linux sequential run took 8.05 s against 4.07 s in the
+second round; hosted runners are shared, and the comparison uses the series figures (4.1–4.2 s).
