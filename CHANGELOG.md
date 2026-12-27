@@ -11,7 +11,7 @@ options, exit codes, `--json` output fields) are the public interface.
   workers, each with its own source and destination connections, for PostgreSQL destinations. Every stream is also
   fenced by its own lock, so a second runner can never write a stream a worker is writing (ADR-010). Measured
   about 4× faster for four tables with `parallelism: 4` (docs/benchmarks.md).
-- `syncforge-bench headroom` and an on-demand `bench` workflow (hosted Linux and Windows runners).
+- `syncforge-bench headroom` and `partition`, and an on-demand `bench` workflow (hosted Linux and Windows runners).
 
 ### Changed
 - Connector contract: `Capabilities` gained `parallel_apply`; destinations with it are also locked per stream

@@ -193,3 +193,24 @@ the `headroom_4_streams_parallelism_4` row above is the engine itself, about 4×
 On the runners (`bench` run [52115092514](https://github.com/bloopdex/syncforge/actions/runs/52115092514), on
 `2791ed2`): about 2.4× on Linux and 2.1× on Windows. *One Linux sequential run took 8.05 s against 4.07 s in the
 second round; hosted runners are shared, and the comparison uses the series figures (4.1–4.2 s).
+
+## Partitioned copy of one table (v3 decision) — 2026-12-27, 400k rows
+
+`syncforge-bench 400000 partition`: one pipeline copying a 400k-row table, against four pipelines copying four
+100k-row key ranges of it concurrently into the same destination table (simulated with one source table per
+range; the engine does not split tables). Two rounds per run.
+
+| Machine | one stream | 4 ranges concurrently |
+|---|---|---|
+| local Windows (16 CPUs) | 9.44 / 8.99 s, 9.45 / 8.50 s | 2.30 / 2.21 s, 2.23 / 2.21 s |
+| Linux runner, run [52115821331](https://github.com/bloopdex/syncforge/actions/runs/52115821331) | 5.96 / 5.94 s | 5.16 / 2.96 s |
+| Linux runner, run [52116270691](https://github.com/bloopdex/syncforge/actions/runs/52116270691) | 5.98 / 9.70 s | 2.85 / 2.82 s |
+| Windows runner, run 52115821331 | 20.71 / 10.72 s | 7.61 / 6.40 s |
+| Windows runner, run 52116270691 | 11.52 / 12.51 s | 5.96 / 12.64 s |
+
+The local figures overstate the gain: one long destination session slows down on that machine (see above). On
+Linux the split is about 2.1× in three rounds out of four (1.15× in the other); on Windows it varies from 1.0× to
+2.7×. **Decision: not built in 3.0.0.** The gain is real on Linux but not consistent, and the feature needs a
+source contract change (reads bounded above), per-range checkpoints and a sweep merged across ranges. Each of
+those touches the crash-safety protocol. It stays a candidate for a 3.x release if a workload shows one table
+dominating. Tables of different sizes are already spread over workers by `parallelism`.

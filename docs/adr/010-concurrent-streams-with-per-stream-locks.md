@@ -49,5 +49,7 @@ ordered change log is applied in commit order (ADR-008).
 - One more advisory lock per stream per run, held for the session.
 - A worker that cannot start (connection refused) stops the others from taking new streams. Streams already
   running finish, and the run fails with that error.
-- A single large table is still copied by one worker. Partitioned copy remains open, pending measurement.
+- A single large table is still copied by one worker. Partitioned copy was measured afterwards (benchmarks,
+  "Partitioned copy of one table"): about 2× on Linux in most rounds, inconsistent on Windows. It is not built,
+  because it needs bounded source reads and per-range checkpoints.
 - Connections per run: 2 × N (source and destination), plus the main pair.
