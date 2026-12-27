@@ -50,8 +50,18 @@ pub fn hit(name: &str) -> Result<()> {
                 std::process::exit(CRASH_EXIT_CODE);
             }
             "panic" => panic!("failpoint {name}"),
-            "error" => return Err(Error::new(ErrorKind::Connection, format!("failpoint {name}: injected failure"))),
-            "fatal" => return Err(Error::new(ErrorKind::Database, format!("failpoint {name}: injected failure"))),
+            "error" => {
+                return Err(Error::new(
+                    ErrorKind::Connection,
+                    format!("failpoint {name}: injected failure"),
+                ));
+            }
+            "fatal" => {
+                return Err(Error::new(
+                    ErrorKind::Database,
+                    format!("failpoint {name}: injected failure"),
+                ));
+            }
             _ => {}
         }
     }

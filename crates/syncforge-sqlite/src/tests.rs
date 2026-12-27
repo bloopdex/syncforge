@@ -1,0 +1,179 @@
+use super::*;
+use std::time::Duration;
+use syncforge_core::config::{StreamConfig, TlsMode};
+use syncforge_core::model::{Column, Schema};
+
+fn ep(path: &std::path::Path) -> Endpoint {
+    Endpoint {
+        kind: "sqlite".into(),
+        url: None,
+        path: Some(path.to_path_buf()),
+        password: None,
+        tls: TlsMode::Disable,
+        ca_file: None,
+        connect_timeout: Duration::from_secs(1),
+        statement_timeout: Duration::from_secs(1),
+    }
+}
+
+fn col(name: &str, ty: LogicalType, nullable: bool) -> Column {
+    Column {
+        name: name.into(),
+        ty,
+        nullable,
+        native_type: String::new(),
+    }
+}
+
+fn binding(table: &str, cols: Vec<Column>) -> StreamBinding {
+    StreamBinding {
+        index: 0,
+        config: StreamConfig {
+            source: table.into(),
+            destination: table.into(),
+            key: None,
+            columns: None,
+            cursor: None,
+            lookback: None,
+            delete_missing: false,
+            soft_delete_column: None,
+        },
+        schema: Schema {
+            columns: cols,
+            key: vec![0],
+        },
+    }
+}
+
+fn up(vals: Vec<Value>) -> Change {
+    Change {
+        stream: 0,
+        op: Op::Upsert,
+        record: Record { values: vals },
+    }
+}
+
+fn setup(sql: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("d.db");
+    Connection::open(&p).unwrap().execute_batch(sql).unwrap();
+    (dir, p)
+}
+
+#[test]
+fn values_round_trip_exactly_and_replays_are_no_ops() {
+    let (_d, p) =
+        setup("CREATE TABLE t (id TEXT PRIMARY KEY, amount TEXT, f REAL, ok INTEGER, raw BLOB, doc TEXT, at TEXT)");
+    let b = binding(
+        "t",
+        vec![
+            col("id", LogicalType::Text, false),
+            col("amount", LogicalType::Decimal, true),
+            col("f", LogicalType::Float, true),
+            col("ok", LogicalType::Bool, true),
+            col("raw", LogicalType::Bytes, true),
+            col("doc", LogicalType::Json, true),
+            col("at", LogicalType::TimestampTz, true),
+        ],
+    );
+    let rows = vec![
+        up(vec![
+            Value::Text("b".into()),
+            Value::Decimal("1.10".into()),
+            Value::Float(f64::INFINITY),
+            Value::Bool(true),
+            Value::Bytes(vec![0, 255]),
+            Value::Json(serde_json::json!(null)),
+            Value::TimestampTz("2026-01-01 08:00:00+00".into()),
+        ]),
+        up(vec![
+            Value::Text("B".into()),
+            Value::Decimal("007".into()),
+            Value::Null,
+            Value::Bool(false),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]),
+    ];
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    d.lock("p").unwrap();
+    d.prepare("p", std::slice::from_ref(&b)).unwrap();
+    let cp = Position(serde_json::json!({"n": 1}));
+    assert_eq!(d.apply("p", "t", &b, &rows, &cp).unwrap().upserted, 2);
+    assert_eq!(
+        d.apply("p", "t", &b, &rows, &cp).unwrap().upserted,
+        0,
+        "identical rows are not rewritten"
+    );
+    assert_eq!(d.read_checkpoint("p", "t").unwrap(), Some(cp));
+    let back = d.scan(&b, None, 10).unwrap();
+    // Bytewise order: 'B' < 'b'.
+    assert_eq!(back[0].values, rows[1].record.values);
+    assert_eq!(back[1].values, rows[0].record.values);
+    let after = d.scan(&b, Some(&Key(vec![Value::Text("B".into())])), 10).unwrap();
+    assert_eq!(after.len(), 1);
+}
+
+#[test]
+fn lossy_affinities_are_refused_with_a_remedy() {
+    let (_d, p) = setup("CREATE TABLE t (id INTEGER PRIMARY KEY, code NUMERIC, f INTEGER)");
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    let b = binding(
+        "t",
+        vec![col("id", LogicalType::Int, false), col("code", LogicalType::Text, true)],
+    );
+    let e = d.prepare("p", &[b]).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema);
+    assert!(e.message.contains("Numeric affinity"), "{e}");
+    assert!(e.hint.unwrap().contains("TEXT"));
+    let b = binding(
+        "t",
+        vec![col("id", LogicalType::Int, false), col("f", LogicalType::Float, true)],
+    );
+    assert!(d.prepare("p", &[b]).is_err());
+}
+
+#[test]
+fn nan_is_refused_not_stored_as_null() {
+    let (_d, p) = setup("CREATE TABLE t (id INTEGER PRIMARY KEY, f REAL)");
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    let b = binding(
+        "t",
+        vec![col("id", LogicalType::Int, false), col("f", LogicalType::Float, true)],
+    );
+    d.prepare("p", std::slice::from_ref(&b)).unwrap();
+    let e = d
+        .apply(
+            "p",
+            "t",
+            &b,
+            &[up(vec![Value::Int(1), Value::Float(f64::NAN)])],
+            &Position::start(),
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidRecord);
+    assert_eq!(d.read_checkpoint("p", "t").unwrap(), None);
+}
+
+#[test]
+fn second_runner_is_locked_out() {
+    let (_d, p) = setup("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    let mut a = SqliteDestination::new(&ep(&p)).unwrap();
+    let mut b = SqliteDestination::new(&ep(&p)).unwrap();
+    a.lock("x").unwrap();
+    assert_eq!(b.lock("x").unwrap_err().kind, ErrorKind::Locked);
+    b.lock("y").unwrap();
+    drop(a);
+    b.lock("x").unwrap();
+}
+
+#[test]
+fn missing_database_is_not_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("absent.db");
+    let mut d = SqliteDestination::new(&ep(&p)).unwrap();
+    let b = binding("t", vec![col("id", LogicalType::Int, false)]);
+    assert_eq!(d.prepare("p", &[b]).unwrap_err().kind, ErrorKind::Schema);
+    assert!(!p.exists());
+}

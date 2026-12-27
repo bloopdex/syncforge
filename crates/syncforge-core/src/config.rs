@@ -200,7 +200,7 @@ pub struct PipelineConfig {
 }
 
 /// Known connector kinds and what they can be used as.
-pub const SOURCE_KINDS: &[&str] = &["postgres", "sqlite"];
+pub const SOURCE_KINDS: &[&str] = &["postgres"];
 pub const DESTINATION_KINDS: &[&str] = &["postgres", "sqlite"];
 
 fn is_identifier(s: &str) -> bool {
@@ -272,12 +272,20 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             errors.push(format!("{at}.name: duplicate pipeline name '{}'", p.name));
         }
         let source = endpoint(p.source, &format!("{at}.source"), SOURCE_KINDS, base, errors);
-        let destination = endpoint(p.destination, &format!("{at}.destination"), DESTINATION_KINDS, base, errors);
+        let destination = endpoint(
+            p.destination,
+            &format!("{at}.destination"),
+            DESTINATION_KINDS,
+            base,
+            errors,
+        );
         let mode = match p.mode.as_str() {
             "full" => Mode::Full,
             "incremental" => Mode::Incremental,
             other => {
-                errors.push(format!("{at}.mode: unknown mode '{other}' (expected full or incremental)"));
+                errors.push(format!(
+                    "{at}.mode: unknown mode '{other}' (expected full or incremental)"
+                ));
                 Mode::Full
             }
         };
@@ -289,7 +297,9 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             None | Some("fail") => OnInvalid::Fail,
             Some("dead_letter") => OnInvalid::DeadLetter,
             Some(o) => {
-                errors.push(format!("{at}.on_invalid: unknown policy '{o}' (expected fail or dead_letter)"));
+                errors.push(format!(
+                    "{at}.on_invalid: unknown policy '{o}' (expected fail or dead_letter)"
+                ));
                 OnInvalid::Fail
             }
         };
@@ -396,7 +406,9 @@ fn endpoint(e: EndpointWire, at: &str, kinds: &[&str], base: &Path, errors: &mut
     if let Some(u) = &e.url
         && crate::secret::redact_url(u) != *u
     {
-        errors.push(format!("{at}.url: must not contain a password; use password_env or password_file"));
+        errors.push(format!(
+            "{at}.url: must not contain a password; use password_env or password_file"
+        ));
     }
     let server = e.kind == "postgres";
     if server {
@@ -433,7 +445,9 @@ fn endpoint(e: EndpointWire, at: &str, kinds: &[&str], base: &Path, errors: &mut
         Some("require") => TlsMode::Require,
         Some("disable") => TlsMode::Disable,
         Some(o) => {
-            errors.push(format!("{at}.tls: unknown mode '{o}' (expected verify-full, require or disable)"));
+            errors.push(format!(
+                "{at}.tls: unknown mode '{o}' (expected verify-full, require or disable)"
+            ));
             TlsMode::VerifyFull
         }
     };

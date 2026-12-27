@@ -8,9 +8,11 @@ use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
+type Fetch<'a> = Box<dyn FnMut(Option<&Key>, usize) -> Result<Vec<Record>> + 'a>;
+
 /// Paged, order-checked reader over one side.
 pub struct OrderedScan<'a> {
-    fetch: Box<dyn FnMut(Option<&Key>, usize) -> Result<Vec<Record>> + 'a>,
+    fetch: Fetch<'a>,
     binding: &'a StreamBinding,
     page: usize,
     buf: VecDeque<Record>,
@@ -55,7 +57,9 @@ impl<'a> OrderedScan<'a> {
                         self.side,
                         self.binding.scope()
                     ))
-                    .with_hint("the connector's key ordering differs from SyncForge's (text keys must sort bytewise)"));
+                    .with_hint(
+                        "the connector's key ordering differs from SyncForge's (text keys must sort bytewise)",
+                    ));
                 }
                 prev = Some(k);
             }

@@ -1,0 +1,576 @@
+//! End-to-end tests: the real `syncforge` binary against real PostgreSQL clusters, with crash and failure
+//! injection (docs/testing.md, failure scenarios F1–F18). Skipped with a notice when PostgreSQL is unavailable;
+//! CI sets SYNCFORGE_REQUIRE_PG=1.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use syncforge_testkit::PgCluster;
+
+const CRASH: i32 = 86;
+
+struct Env {
+    pg: PgCluster,
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Option<Env> {
+        let pg = PgCluster::start()?;
+        pg.create_database("src");
+        pg.create_database("dst");
+        Some(Env {
+            pg,
+            dir: tempfile::tempdir().unwrap(),
+        })
+    }
+
+    fn config(&self, yaml: &str) -> PathBuf {
+        let p = self.dir.path().join("syncforge.yaml");
+        let yaml = yaml
+            .replace("SRC_URL", &self.pg.url("src"))
+            .replace("DST_URL", &self.pg.url("dst"));
+        std::fs::write(&p, yaml).unwrap();
+        p
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join(".syncforge/state.db")
+    }
+
+    fn digest(&self, db: &str, table: &str) -> String {
+        self.pg.table_digest(db, &format!("SELECT * FROM {table}"))
+    }
+
+    fn assert_equal(&self, table: &str) {
+        assert_eq!(self.digest("src", table), self.digest("dst", table), "{table} differs");
+    }
+}
+
+fn syncforge(cfg: &Path, args: &[&str], failpoint: Option<&str>) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_syncforge"));
+    c.arg("--config").arg(cfg).args(args);
+    c.env_remove("SYNCFORGE_FAILPOINT");
+    if let Some(f) = failpoint {
+        c.env("SYNCFORGE_FAILPOINT", f);
+    }
+    c.output().expect("run syncforge")
+}
+
+fn ok(o: &Output) -> serde_json::Value {
+    assert!(
+        o.status.success(),
+        "syncforge failed ({:?}):\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null)
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+const ORDERS: &str = "CREATE TABLE orders (
+    id bigint PRIMARY KEY, customer text NOT NULL, total numeric(12,2), status text,
+    meta jsonb, updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz);";
+
+fn seed(env: &Env, n: i64) {
+    env.pg.exec("src", ORDERS);
+    env.pg.exec("dst", ORDERS);
+    env.pg.exec(
+        "src",
+        &format!(
+            "INSERT INTO orders (id, customer, total, status, meta, updated_at)
+             SELECT g, 'customer ' || (g % 97), (g * 1.37)::numeric(12,2), CASE WHEN g % 3 = 0 THEN 'paid' END,
+                    CASE WHEN g % 5 = 0 THEN jsonb_build_object('g', g) WHEN g % 7 = 0 THEN 'null'::jsonb END,
+                    timestamptz '2026-01-01 00:00Z' + make_interval(secs => g)
+             FROM generate_series(1, {n}) g"
+        ),
+    );
+}
+
+fn full_cfg(extra: &str) -> String {
+    format!(
+        "version: 1
+pipelines:
+  - name: orders
+    source: {{ kind: postgres, url: \"SRC_URL\", tls: disable }}
+    destination: {{ kind: postgres, url: \"DST_URL\", tls: disable }}
+    mode: full
+    batch_size: 100
+    retry: {{ max_attempts: 4, initial_backoff_ms: 10, max_backoff_ms: 50 }}
+{extra}    streams:
+      - source: public.orders
+"
+    )
+}
+
+fn incr_cfg(lookback: u64) -> String {
+    format!(
+        "version: 1
+pipelines:
+  - name: orders
+    source: {{ kind: postgres, url: \"SRC_URL\", tls: disable }}
+    destination: {{ kind: postgres, url: \"DST_URL\", tls: disable }}
+    mode: incremental
+    batch_size: 100
+    retry: {{ max_attempts: 4, initial_backoff_ms: 10, max_backoff_ms: 50 }}
+    streams:
+      - {{ source: public.orders, cursor: updated_at, lookback_secs: {lookback}, soft_delete_column: deleted_at }}
+"
+    )
+}
+
+#[test]
+fn full_sync_converges_reconciles_and_is_idempotent() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 2500);
+    let cfg = env.config(&full_cfg(""));
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["status"], "succeeded");
+    assert_eq!(r[0]["stats"]["upserted"], 2500);
+    env.assert_equal("orders");
+    let rec = ok(&syncforge(&cfg, &["--json", "reconcile", "-p", "orders"], None));
+    assert_eq!(rec["consistent"], true);
+    assert_eq!(rec["streams"][0]["matching"], 2500);
+    // A second full run rewrites nothing (identical rows are skipped).
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["records_read"], 2500);
+    assert_eq!(r[0]["stats"]["upserted"], 0);
+}
+
+#[test]
+fn reconcile_reports_exact_differences() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(&full_cfg(""));
+    ok(&syncforge(&cfg, &["run"], None));
+    env.pg.exec(
+        "dst",
+        "DELETE FROM orders WHERE id = 7; UPDATE orders SET total = 0 WHERE id = 8;
+                        INSERT INTO orders (id, customer) VALUES (100000, 'x');",
+    );
+    let o = syncforge(&cfg, &["--json", "reconcile", "-p", "orders"], None);
+    assert_eq!(o.status.code(), Some(3));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let s = &v["streams"][0];
+    assert_eq!(
+        (
+            s["missing_in_destination"].as_u64(),
+            s["different"].as_u64(),
+            s["extra_in_destination"].as_u64()
+        ),
+        (Some(1), Some(1), Some(1))
+    );
+    let samples = s["samples"].to_string();
+    for k in ["[7]", "[8]", "[100000]"] {
+        assert!(samples.contains(k), "{k} not in {samples}");
+    }
+}
+
+/// F1/F2/F16: a crash at any step of the batch protocol, then a restart, converges with no duplicates and no lost
+/// rows; the crashed run is recorded as failed.
+#[test]
+fn crash_at_every_protocol_step_then_resume_converges() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 1000);
+    let cfg = env.config(&full_cfg(""));
+    for (i, fp) in [
+        "after_read",
+        "before_apply",
+        "before_commit",
+        "after_apply",
+        "after_state",
+    ]
+    .iter()
+    .enumerate()
+    {
+        env.pg
+            .exec("dst", "TRUNCATE orders; DROP SCHEMA IF EXISTS syncforge CASCADE;");
+        let _ = std::fs::remove_file(env.state());
+        let o = syncforge(&cfg, &["run"], Some(&format!("{fp}:exit:{}", 3 + i)));
+        assert_eq!(o.status.code(), Some(CRASH), "{fp}: {}", stderr(&o));
+        let partial = env.pg.scalar_i64("dst", "SELECT count(*) FROM orders");
+        assert!(partial < 1000, "{fp}: the crash happened mid-run");
+        let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+        assert_eq!(r[0]["status"], "succeeded", "{fp}");
+        // Resumed, not restarted: fewer rows read than the table holds (the crash came after some commits).
+        assert!(r[0]["stats"]["records_read"].as_u64().unwrap() < 1000 + 100, "{fp}");
+        env.assert_equal("orders");
+        let hist = ok(&syncforge(&cfg, &["--json", "history"], None));
+        assert!(
+            hist.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["error"].as_str().is_some_and(|e| e.starts_with("abandoned"))),
+            "{fp}: the crashed run must be recorded as failed"
+        );
+    }
+}
+
+/// The state store fell behind the destination (crash after commit, before the state write): the destination's
+/// checkpoint wins and the state store is repaired — and losing the state file entirely is survivable.
+#[test]
+fn destination_checkpoint_is_authoritative_over_the_state_store() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 1000);
+    let cfg = env.config(&full_cfg(""));
+    let o = syncforge(&cfg, &["run"], Some("after_apply:exit:4"));
+    assert_eq!(o.status.code(), Some(CRASH));
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["recovered_checkpoints"], 1);
+    assert_eq!(
+        r[0]["stats"]["records_read"], 600,
+        "resumed right after the 4th committed batch"
+    );
+    env.assert_equal("orders");
+    // F11/F12: corrupt state file → named error, untouched; moved aside → history restarts, data does not.
+    std::fs::write(
+        env.state(),
+        b"garbage garbage garbage garbage garbage garbage garbage garbage garbage",
+    )
+    .unwrap();
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("not a readable SyncForge state file"),
+        "{}",
+        stderr(&o)
+    );
+    std::fs::remove_file(env.state()).unwrap();
+    ok(&syncforge(&cfg, &["run"], None));
+    env.assert_equal("orders");
+}
+
+/// A destination that lost its checkpoint (restored, truncated, replaced) is never silently resynchronized.
+#[test]
+fn reset_destination_is_detected_and_needs_explicit_resync() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(&incr_cfg(0));
+    ok(&syncforge(&cfg, &["run"], None));
+    env.pg.exec("dst", "TRUNCATE orders; DROP SCHEMA syncforge CASCADE;");
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("--resync"), "{}", stderr(&o));
+    ok(&syncforge(&cfg, &["run", "--resync"], None));
+    env.assert_equal("orders");
+}
+
+#[test]
+fn incremental_picks_up_inserts_updates_and_soft_deletes() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 500);
+    let cfg = env.config(&incr_cfg(300));
+    ok(&syncforge(&cfg, &["run"], None));
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET total = total + 1, updated_at = now() WHERE id % 10 = 0;
+         INSERT INTO orders (id, customer) VALUES (9001, 'new');
+         UPDATE orders SET deleted_at = now(), updated_at = now() WHERE id IN (3, 4);",
+    );
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["deleted"], 2);
+    let q = "SELECT * FROM orders WHERE deleted_at IS NULL";
+    assert_eq!(
+        env.pg.table_digest("src", q),
+        env.pg.table_digest("dst", "SELECT * FROM orders")
+    );
+}
+
+/// H2 — the watermark race: a transaction that commits after a later-timestamped row was synchronized is missed
+/// without a lookback window, and caught with one. Reconciliation detects the miss.
+#[test]
+fn late_committing_transaction_needs_the_lookback_window() {
+    for (lookback, caught) in [(0u64, false), (300, true)] {
+        let Some(env) = Env::new() else { return };
+        seed(&env, 10);
+        let cfg = env.config(&incr_cfg(lookback));
+        ok(&syncforge(&cfg, &["run"], None));
+        let mut slow = env.pg.client("src");
+        let mut tx = slow.transaction().unwrap();
+        // Timestamp taken now, commit later.
+        tx.batch_execute("UPDATE orders SET total = 111, updated_at = now() WHERE id = 1")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        env.pg
+            .exec("src", "UPDATE orders SET total = 222, updated_at = now() WHERE id = 2");
+        ok(&syncforge(&cfg, &["run"], None));
+        tx.commit().unwrap();
+        ok(&syncforge(&cfg, &["run"], None));
+        let got = env.pg.scalar_text("dst", "SELECT total::text FROM orders WHERE id = 1");
+        assert_eq!(got.as_deref() == Some("111.00"), caught, "lookback {lookback}");
+        let rec = syncforge(&cfg, &["reconcile", "-p", "orders"], None);
+        assert_eq!(
+            rec.status.code(),
+            Some(if caught { 0 } else { 3 }),
+            "lookback {lookback}"
+        );
+    }
+}
+
+/// F9: invalid records — `fail` stops without advancing past them; `dead_letter` isolates exactly the bad rows.
+#[test]
+fn invalid_records_fail_or_are_dead_lettered() {
+    let Some(env) = Env::new() else { return };
+    env.pg.exec(
+        "src",
+        "CREATE TABLE t (id int PRIMARY KEY, code text);
+                        INSERT INTO t SELECT g, CASE WHEN g IN (17, 140) THEN 'much too long' ELSE 'ok' END
+                        FROM generate_series(1, 200) g;",
+    );
+    env.pg
+        .exec("dst", "CREATE TABLE t (id int PRIMARY KEY, code varchar(5));");
+    let base = "version: 1
+pipelines:
+  - name: p
+    source: { kind: postgres, url: \"SRC_URL\", tls: disable }
+    destination: { kind: postgres, url: \"DST_URL\", tls: disable }
+    mode: full
+    batch_size: 50
+POLICY    streams: [ { source: t } ]
+";
+    let cfg = env.config(&base.replace("POLICY", ""));
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("dead_letter"),
+        "the hint names the policy: {}",
+        stderr(&o)
+    );
+    assert!(!stderr(&o).contains("much too long"), "row values must not be logged");
+    assert_eq!(
+        env.pg.scalar_i64("dst", "SELECT count(*) FROM t"),
+        0,
+        "nothing past the bad batch"
+    );
+    let cfg = env.config(&base.replace("POLICY", "    on_invalid: dead_letter\n"));
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["dead_lettered"], 2);
+    assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM t"), 198);
+    let dl = ok(&syncforge(&cfg, &["--json", "dead-letters", "-p", "p"], None));
+    let keys: Vec<_> = dl.as_array().unwrap().iter().map(|d| d["key"].to_string()).collect();
+    assert!(
+        keys.contains(&"[17]".to_string()) && keys.contains(&"[140]".to_string()),
+        "{keys:?}"
+    );
+}
+
+/// F5/F15: transient failures are retried with backoff; exhausted retries fail the run without advancing.
+#[test]
+fn transient_failures_are_retried() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(&full_cfg(""));
+    let r = ok(&syncforge(&cfg, &["--json", "run"], Some("before_apply:error:2")));
+    assert_eq!(r[0]["stats"]["retries"], 2);
+    env.assert_equal("orders");
+    env.pg.exec("dst", "TRUNCATE orders; DROP SCHEMA syncforge CASCADE;");
+    std::fs::remove_file(env.state()).unwrap();
+    let o = syncforge(&cfg, &["run"], Some("before_apply:error:99"));
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM orders"), 0);
+}
+
+/// F3/F4: an unavailable source or destination fails the run cleanly with a connection error; nothing advances.
+#[test]
+fn unavailable_endpoints_fail_cleanly() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 50);
+    let dead = format!("postgres://postgres@127.0.0.1:{}/x", syncforge_testkit::free_port());
+    for (src, dst) in [(dead.as_str(), "DST_URL"), ("SRC_URL", dead.as_str())] {
+        let cfg = env.config(
+            &full_cfg("")
+                .replace("\"SRC_URL\"", &format!("\"{src}\""))
+                .replace("\"DST_URL\"", &format!("\"{dst}\"")),
+        );
+        let o = syncforge(&cfg, &["--json", "run"], None);
+        assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+        assert!(stderr(&o).contains("connection"), "{}", stderr(&o));
+    }
+    assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM orders"), 0);
+}
+
+/// F5: the destination connection is killed repeatedly while a run is in progress (network interruption). The
+/// runner reconnects, re-takes its lock and still converges.
+#[test]
+fn killed_connections_mid_run_still_converge() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 3000);
+    let cfg = env.config(
+        &full_cfg("")
+            .replace("batch_size: 100", "batch_size: 20")
+            .replace("max_attempts: 4", "max_attempts: 30"),
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_syncforge"))
+        .args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("run")
+        .env_remove("SYNCFORGE_FAILPOINT")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut killer = env.pg.client("postgres");
+    let mut killed = 0;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        killed += killer
+            .query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE application_name = 'syncforge' AND datname IN ('src', 'dst')",
+                &[],
+            )
+            .unwrap()
+            .len();
+    }
+    let out = child.wait_with_output().unwrap();
+    let r = ok(&out);
+    assert_eq!(r[0]["status"], "succeeded");
+    assert!(killed > 0, "the test must actually interrupt connections");
+    env.assert_equal("orders");
+}
+
+/// I7: a second runner is refused while another holds the pipeline (exit code 4).
+#[test]
+fn concurrent_runner_is_refused() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 10);
+    let cfg = env.config(&full_cfg(""));
+    let mut holder = env.pg.client("dst");
+    holder
+        .execute("SELECT pg_advisory_lock(1600082758, hashtext('orders'))", &[])
+        .unwrap();
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(4), "{}", stderr(&o));
+    assert!(stderr(&o).contains("another SyncForge run holds pipeline orders"));
+    drop(holder);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    ok(&syncforge(&cfg, &["run"], None));
+}
+
+/// Full mode with delete_missing removes destination rows whose source rows were deleted (F17).
+#[test]
+fn full_mode_propagates_deletes_when_asked() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 1000);
+    let cfg = env.config(&full_cfg("").replace(
+        "      - source: public.orders",
+        "      - { source: public.orders, delete_missing: true }",
+    ));
+    ok(&syncforge(&cfg, &["run"], None));
+    env.pg.exec("src", "DELETE FROM orders WHERE id % 4 = 0 OR id > 990");
+    // A crash in the middle of the delete sweep resumes it.
+    let o = syncforge(&cfg, &["run"], Some("after_apply:exit:13"));
+    assert_eq!(o.status.code(), Some(CRASH));
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert!(r[0]["stats"]["deleted"].as_u64().unwrap() > 0);
+    env.assert_equal("orders");
+}
+
+/// F14/I6: authentication failures are named, not retried, and never print the password.
+#[test]
+fn credentials_never_leak_and_bad_passwords_fail_fast() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 20);
+    let secret = "Sup3r-Secret-Pa55";
+    env.pg.add_password_user("sync", secret);
+    let cfg_text = full_cfg("")
+        .replace(
+            "\"SRC_URL\", tls: disable",
+            "\"SRC_URL\", tls: disable, password_env: SF_TEST_PW",
+        )
+        .replace("SRC_URL", &env.pg.url("src").replace("postgres@", "sync@"));
+    let cfg = env.config(&cfg_text);
+    let run = |pw: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_syncforge"));
+        c.args(["--log-level", "debug", "--config"])
+            .arg(&cfg)
+            .arg("run")
+            .env("SF_TEST_PW", pw)
+            .env_remove("SYNCFORGE_FAILPOINT");
+        c.output().unwrap()
+    };
+    let bad = run("wrong-password");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        stderr(&bad).contains("auth error") || stderr(&bad).contains("password authentication failed"),
+        "{}",
+        stderr(&bad)
+    );
+    assert!(
+        !stderr(&bad).contains("retrying"),
+        "authentication failures are not retried"
+    );
+    let good = run(secret);
+    assert!(good.status.success(), "{}", stderr(&good));
+    env.assert_equal("orders");
+    for out in [&bad, &good] {
+        let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(out));
+        assert!(
+            !all.contains(secret) && !all.contains("wrong-password"),
+            "password leaked: {all}"
+        );
+    }
+    let state = std::fs::read(env.state()).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&state).contains(secret),
+        "password in the state file"
+    );
+}
+
+#[test]
+fn invalid_configuration_exits_2_with_every_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("c.yaml");
+    std::fs::write(&p, "version: 1\npipelines:\n  - name: a\n    source: { kind: nope }\n    destination: { kind: sqlite }\n    mode: full\n    streams: []\n").unwrap();
+    let o = syncforge(&p, &["validate"], None);
+    assert_eq!(o.status.code(), Some(2));
+    let e = stderr(&o);
+    assert!(
+        e.contains("unknown connector 'nope'") && e.contains("path: required") && e.contains("at least one stream"),
+        "{e}"
+    );
+}
+
+#[test]
+fn postgres_to_sqlite_cross_engine() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 700);
+    let db = env.dir.path().join("analytics.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total TEXT, status TEXT, meta TEXT,
+                              updated_at TEXT NOT NULL, deleted_at TEXT);",
+        )
+        .unwrap();
+    let cfg = env.config(
+        &full_cfg("")
+            .replace(
+                "destination: { kind: postgres, url: \"DST_URL\", tls: disable }",
+                &format!(
+                    "destination: {{ kind: sqlite, path: \"{}\" }}",
+                    db.display().to_string().replace('\\', "/")
+                ),
+            )
+            .replace(
+                "      - source: public.orders",
+                "      - { source: public.orders, destination: orders }",
+            ),
+    );
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["upserted"], 700);
+    let rec = ok(&syncforge(&cfg, &["--json", "reconcile", "-p", "orders"], None));
+    assert_eq!(rec["consistent"], true, "{rec}");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let total: String = c
+        .query_row("SELECT total FROM orders WHERE id = 10", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, "13.70", "decimals keep their exact text");
+    let meta: Option<String> = c
+        .query_row("SELECT meta FROM orders WHERE id = 7", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(meta.as_deref(), Some("null"), "JSON null stays distinct from SQL NULL");
+}

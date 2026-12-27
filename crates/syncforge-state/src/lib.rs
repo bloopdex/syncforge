@@ -144,7 +144,9 @@ impl SqliteState {
         if version == 0 && !fresh {
             let tables: i64 = self
                 .conn
-                .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'runs'", [], |r| r.get(0))
+                .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'runs'", [], |r| {
+                    r.get(0)
+                })
                 .map_err(db_err)?;
             if tables > 0 {
                 return Err(Error::state(format!(
@@ -365,7 +367,8 @@ mod tests {
         let pos = Position(serde_json::json!({"after": [1, "a"]}));
         s.save_checkpoint("p", "t", &pos, run).unwrap();
         assert_eq!(s.checkpoint("p", "t").unwrap(), Some(pos));
-        s.finish_run(run, RunStatus::Succeeded, &RunStats::default(), None).unwrap();
+        s.finish_run(run, RunStatus::Succeeded, &RunStats::default(), None)
+            .unwrap();
         drop(s);
         let mut s = SqliteState::open(&path).unwrap();
         let runs = s.runs(Some("p"), 10).unwrap();
@@ -394,7 +397,11 @@ mod tests {
         std::fs::write(&path, &garbage).unwrap();
         let e = SqliteState::open(&path).err().unwrap();
         assert_eq!(e.kind, ErrorKind::State);
-        assert_eq!(std::fs::read(&path).unwrap(), garbage, "the corrupt file must be left untouched");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            garbage,
+            "the corrupt file must be left untouched"
+        );
     }
 
     #[test]
@@ -403,7 +410,8 @@ mod tests {
         let path = dir.path().join("s.db");
         drop(SqliteState::open(&path).unwrap());
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'", []).unwrap();
+        c.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'", [])
+            .unwrap();
         drop(c);
         let e = SqliteState::open(&path).err().unwrap();
         assert!(e.message.contains("schema version 99"), "{e}");
@@ -415,10 +423,7 @@ mod tests {
         let path = dir.path().join("s.db");
         let mut s = SqliteState::open(&path).unwrap();
         s.conn
-            .execute(
-                "INSERT INTO checkpoints VALUES ('p', 't', '{not json', 1, 'x')",
-                [],
-            )
+            .execute("INSERT INTO checkpoints VALUES ('p', 't', '{not json', 1, 'x')", [])
             .unwrap();
         assert_eq!(s.checkpoint("p", "t").unwrap_err().kind, ErrorKind::State);
     }

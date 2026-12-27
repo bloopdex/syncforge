@@ -45,10 +45,8 @@ pub fn client_config(ep: &Endpoint) -> Result<ClientConfig> {
                 }
             }
             if roots.is_empty() {
-                return Err(
-                    Error::config("no trusted CA certificates for tls = \"verify-full\"")
-                        .with_hint("set ca_file to the server's CA certificate (PEM)"),
-                );
+                return Err(Error::config("no trusted CA certificates for tls = \"verify-full\"")
+                    .with_hint("set ca_file to the server's CA certificate (PEM)"));
             }
             builder.with_root_certificates(roots).with_no_client_auth()
         }

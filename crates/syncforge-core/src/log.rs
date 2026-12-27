@@ -63,7 +63,11 @@ impl Logger {
     }
 
     pub fn render(&self, level: Level, msg: &str, fields: &[Field<'_>]) -> String {
-        let all = self.context.iter().map(|(k, v)| (k.as_str(), v)).chain(fields.iter().map(|(k, v)| (*k, v)));
+        let all = self
+            .context
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .chain(fields.iter().map(|(k, v)| (*k, v)));
         match self.format {
             Format::Json => {
                 let mut m = serde_json::Map::new();

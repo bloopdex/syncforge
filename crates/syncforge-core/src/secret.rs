@@ -46,7 +46,10 @@ impl SecretRef {
             }),
             SecretRef::File(path) => {
                 let s = std::fs::read_to_string(path).map_err(|e| {
-                    Error::new(ErrorKind::Auth, format!("cannot read secret file {}: {e}", path.display()))
+                    Error::new(
+                        ErrorKind::Auth,
+                        format!("cannot read secret file {}: {e}", path.display()),
+                    )
                 })?;
                 // A trailing newline from `echo pw > file` is not part of the secret.
                 Ok(Secret(s.trim_end_matches(['\r', '\n']).to_string()))

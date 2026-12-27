@@ -154,9 +154,8 @@ impl Source for PgSource {
                 .position(|c| &c.name == k)
                 .ok_or_else(|| Error::schema(format!("{at}: key column {k} is not synchronized")))?;
             if columns[i].nullable {
-                return Err(Error::schema(format!("{at}: key column {k} is nullable")).with_hint(
-                    "rows with a NULL key cannot be identified; use NOT NULL columns as the key",
-                ));
+                return Err(Error::schema(format!("{at}: key column {k} is nullable"))
+                    .with_hint("rows with a NULL key cannot be identified; use NOT NULL columns as the key"));
             }
             if !orderable_key(&columns[i].ty) {
                 return Err(Error::schema(format!(
@@ -220,13 +219,17 @@ impl Source for PgSource {
     }
 
     fn resume_position(&mut self, b: &StreamBinding, mode: Mode, stored: Option<&Position>) -> Result<Position> {
-        let Some(stored) = stored else { return Ok(Position::start()) };
+        let Some(stored) = stored else {
+            return Ok(Position::start());
+        };
         if mode == Mode::Incremental
             && let Some(c) = stored.get("cursor")
         {
             let t = self.table(b)?;
             // Re-read the window in which transactions may still have been committing (H2).
-            return Ok(Position(json!({"cursor": c, "key": null, "rewind_secs": t.rewind_secs})));
+            return Ok(Position(
+                json!({"cursor": c, "key": null, "rewind_secs": t.rewind_secs}),
+            ));
         }
         Ok(stored.clone())
     }
@@ -240,7 +243,10 @@ impl Source for PgSource {
                 self.key_page(b, after.as_ref(), limit)?
             }
             Mode::Incremental => {
-                let cur = t.cursor.clone().ok_or_else(|| Error::internal("incremental stream without cursor"))?;
+                let cur = t
+                    .cursor
+                    .clone()
+                    .ok_or_else(|| Error::internal("incremental stream without cursor"))?;
                 let cexpr = |a: &str| format!("{a}.{}", quote_ident(&cur.name));
                 let keys = Self::key_exprs(b, "t");
                 let mut order = vec![cexpr("t")];
@@ -250,7 +256,10 @@ impl Source for PgSource {
                 let mut cond = format!("{} IS NOT NULL", cexpr("t"));
                 if let Some(cv) = from.get("cursor") {
                     obj.insert(cur.name.clone(), cv.clone());
-                    let rq = format!("FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r", t.info.qualified);
+                    let rq = format!(
+                        "FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r",
+                        t.info.qualified
+                    );
                     match key_from_position(b, from.get("key"))? {
                         Some(k) => {
                             Self::key_object(b, &k, &mut obj);

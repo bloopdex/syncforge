@@ -1,0 +1,502 @@
+//! `syncforge` — the command-line interface (docs/cli.md).
+//!
+//! Exit codes: 0 success · 1 failure · 2 invalid configuration or usage · 3 reconciliation found differences ·
+//! 4 the pipeline is locked by another run.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+use syncforge_core::config::{self, Config, Endpoint, PipelineConfig};
+use syncforge_core::connector::{Destination, Source, StreamBinding};
+use syncforge_core::engine::{Engine, RunOptions, RunReport, retry};
+use syncforge_core::log::{Format, Level, Logger};
+use syncforge_core::reconcile::{OrderedScan, StreamReport, compare};
+use syncforge_core::state::RunStatus;
+use syncforge_core::{Error, ErrorKind, Result};
+use syncforge_state::SqliteState;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Parser)]
+#[command(name = "syncforge", version = VERSION, about = "Reliable, verifiable data synchronization")]
+struct Cli {
+    /// Configuration file.
+    #[arg(short, long, global = true, default_value = "syncforge.yaml")]
+    config: PathBuf,
+    /// Log format on stderr.
+    #[arg(long, global = true, value_enum, default_value = "text")]
+    log_format: LogFormat,
+    /// Minimum log level.
+    #[arg(long, global = true, value_enum, default_value = "info")]
+    log_level: LogLevel,
+    /// Print command results as JSON on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check the configuration file without connecting to anything.
+    Validate,
+    /// Synchronize one pipeline (or all of them).
+    Run {
+        /// Pipeline name; omit to run every pipeline in order.
+        #[arg(short, long)]
+        pipeline: Option<String>,
+        /// Forget the checkpoints and synchronize from the beginning.
+        #[arg(long)]
+        resync: bool,
+        /// Repeat the run with this pause between runs (e.g. 30s, 5m, 1h) until the process is stopped.
+        #[arg(long, value_parser = parse_duration)]
+        every: Option<Duration>,
+    },
+    /// Show each stream's checkpoint and the latest run per pipeline.
+    Status {
+        #[arg(short, long)]
+        pipeline: Option<String>,
+    },
+    /// Show execution history.
+    History {
+        #[arg(short, long)]
+        pipeline: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Compare source and destination contents and report differences with their keys.
+    Reconcile {
+        #[arg(short, long)]
+        pipeline: String,
+        /// Only this stream (destination name).
+        #[arg(long)]
+        stream: Option<String>,
+        /// Rows per page read from each side.
+        #[arg(long, default_value_t = 5000)]
+        page_size: usize,
+        /// How many differing keys to print per stream.
+        #[arg(long, default_value_t = 20)]
+        show: usize,
+    },
+    /// List records rejected under `on_invalid: dead_letter`.
+    DeadLetters {
+        #[arg(short, long)]
+        pipeline: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid duration '{s}' (examples: 30s, 5m, 1h)"))?;
+    let secs = match unit {
+        "s" | "" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return Err(format!("invalid duration unit in '{s}' (use s, m or h)")),
+    };
+    if secs == 0 {
+        return Err("duration must be positive".into());
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let log = Logger::new(
+        match cli.log_format {
+            LogFormat::Text => Format::Text,
+            LogFormat::Json => Format::Json,
+        },
+        match cli.log_level {
+            LogLevel::Debug => Level::Debug,
+            LogLevel::Info => Level::Info,
+            LogLevel::Warn => Level::Warn,
+            LogLevel::Error => Level::Error,
+        },
+    );
+    match execute(&cli, &log) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {}", e.message);
+            if let Some(h) = &e.hint {
+                eprintln!("hint: {h}");
+            }
+            ExitCode::from(match e.kind {
+                ErrorKind::Config => 2,
+                ErrorKind::Locked => 4,
+                _ => 1,
+            })
+        }
+    }
+}
+
+fn print(cli: &Cli, value: &serde_json::Value, human: impl FnOnce() -> String) {
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    } else {
+        print!("{}", human());
+    }
+}
+
+pub fn make_source(ep: &Endpoint) -> Result<Box<dyn Source>> {
+    match ep.kind.as_str() {
+        "postgres" => Ok(Box::new(syncforge_postgres::PgSource::new(ep.clone()))),
+        k => Err(Error::config(format!("'{k}' cannot be used as a source"))),
+    }
+}
+
+pub fn make_destination(ep: &Endpoint) -> Result<Box<dyn Destination>> {
+    match ep.kind.as_str() {
+        "postgres" => Ok(Box::new(syncforge_postgres::PgDestination::new(ep.clone()))),
+        "sqlite" => Ok(Box::new(syncforge_sqlite::SqliteDestination::new(ep)?)),
+        k => Err(Error::config(format!("'{k}' cannot be used as a destination"))),
+    }
+}
+
+fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
+    let cfg = config::load(&cli.config)?;
+    match &cli.command {
+        Command::Validate => {
+            let summary: Vec<_> = cfg
+                .pipelines
+                .iter()
+                .map(|p| {
+                    json!({"pipeline": p.name, "mode": p.mode.as_str(), "streams": p.streams.len(),
+                           "source": p.source.describe(), "destination": p.destination.describe()})
+                })
+                .collect();
+            print(cli, &json!({"valid": true, "pipelines": summary}), || {
+                let mut s = format!("{} is valid\n", cfg.path.display());
+                for p in &cfg.pipelines {
+                    s.push_str(&format!(
+                        "  {} ({}, {} stream(s)): {} -> {}\n",
+                        p.name,
+                        p.mode.as_str(),
+                        p.streams.len(),
+                        p.source.describe(),
+                        p.destination.describe()
+                    ));
+                }
+                s
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Run {
+            pipeline,
+            resync,
+            every,
+        } => {
+            let selected: Vec<&PipelineConfig> = match pipeline {
+                Some(n) => vec![cfg.pipeline(n)?],
+                None => cfg.pipelines.iter().collect(),
+            };
+            let mut resync = *resync;
+            loop {
+                let mut code = ExitCode::SUCCESS;
+                let mut reports = Vec::new();
+                for p in &selected {
+                    match run_pipeline(&cfg, p, resync, log) {
+                        Ok(r) => {
+                            if r.error_kind == Some(ErrorKind::Locked) {
+                                code = ExitCode::from(4);
+                            } else if r.status != RunStatus::Succeeded {
+                                code = ExitCode::from(1);
+                            }
+                            reports.push(r);
+                        }
+                        // In a repeating loop a setup failure (e.g. the state file) is reported and retried next round.
+                        Err(e) if every.is_some() => {
+                            log.error("run could not start", &[("error", e.to_string().into())])
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                print(cli, &serde_json::to_value(&reports).unwrap_or_default(), || {
+                    reports.iter().map(human_report).collect()
+                });
+                // A resync applies to the first round only; later rounds continue from the new checkpoints.
+                resync = false;
+                match every {
+                    Some(d) => std::thread::sleep(*d),
+                    None => return Ok(code),
+                }
+            }
+        }
+        Command::Status { pipeline } => {
+            let state = SqliteState::open(&cfg.state)?;
+            let cps = state.checkpoints(pipeline.as_deref())?;
+            let mut latest = Vec::new();
+            for p in &cfg.pipelines {
+                if pipeline.as_ref().is_none_or(|n| n == &p.name) {
+                    latest.extend(state.runs(Some(&p.name), 1)?);
+                }
+            }
+            let v = json!({
+                "checkpoints": cps.iter().map(|c| json!({"pipeline": c.pipeline, "stream": c.scope,
+                    "position": c.position, "run": c.run, "updated_at": c.updated_at})).collect::<Vec<_>>(),
+                "latest_runs": latest.iter().map(run_json).collect::<Vec<_>>(),
+            });
+            print(cli, &v, || {
+                let mut s = String::from("checkpoints:\n");
+                for c in &cps {
+                    s.push_str(&format!(
+                        "  {}/{}  {}  (run {}, {})\n",
+                        c.pipeline, c.scope, c.position, c.run, c.updated_at
+                    ));
+                }
+                s.push_str("latest runs:\n");
+                for r in &latest {
+                    s.push_str(&format!(
+                        "  #{} {} {} {} {}\n",
+                        r.id,
+                        r.pipeline,
+                        r.status,
+                        r.started_at,
+                        r.error.as_deref().unwrap_or("")
+                    ));
+                }
+                s
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::History { pipeline, limit } => {
+            let state = SqliteState::open(&cfg.state)?;
+            let runs = state.runs(pipeline.as_deref(), *limit)?;
+            print(cli, &json!(runs.iter().map(run_json).collect::<Vec<_>>()), || {
+                runs.iter()
+                    .map(|r| {
+                        format!(
+                            "#{:<5} {:<20} {:<11} {:<9} {} → {}  {}  {}\n",
+                            r.id,
+                            r.pipeline,
+                            r.mode,
+                            r.status,
+                            r.started_at,
+                            r.finished_at.as_deref().unwrap_or("-"),
+                            r.stats,
+                            r.error.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect()
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Reconcile {
+            pipeline,
+            stream,
+            page_size,
+            show,
+        } => reconcile(
+            cli,
+            &cfg,
+            cfg.pipeline(pipeline)?,
+            stream.as_deref(),
+            *page_size,
+            *show,
+            log,
+        ),
+        Command::DeadLetters { pipeline, limit } => {
+            cfg.pipeline(pipeline)?;
+            let state = SqliteState::open(&cfg.state)?;
+            let rows = state.dead_letters(pipeline, *limit)?;
+            let v = json!(
+                rows.iter()
+                    .map(|r| json!({"id": r.id, "run": r.run, "stream": r.stream,
+                "key": serde_json::from_str::<serde_json::Value>(&r.key).unwrap_or_default(),
+                "reason": r.reason, "created_at": r.created_at}))
+                    .collect::<Vec<_>>()
+            );
+            print(cli, &v, || {
+                rows.iter()
+                    .map(|r| {
+                        format!(
+                            "#{} run {} {} key={} {} — {}\n",
+                            r.id, r.run, r.stream, r.key, r.created_at, r.reason
+                        )
+                    })
+                    .collect()
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_pipeline(cfg: &Config, p: &PipelineConfig, resync: bool, log: &Logger) -> Result<RunReport> {
+    let mut source = make_source(&p.source)?;
+    let mut destination = make_destination(&p.destination)?;
+    let mut state = SqliteState::open(&cfg.state)?;
+    let mut engine = Engine {
+        pipeline: p,
+        source: source.as_mut(),
+        destination: destination.as_mut(),
+        state: &mut state,
+        log: log.clone(),
+    };
+    engine.run(RunOptions { resync })
+}
+
+fn human_report(r: &RunReport) -> String {
+    let mut s = format!(
+        "run #{} {} {} in {} ms: read {}, upserted {}, deleted {}, dead-lettered {}, retries {}\n",
+        r.run,
+        r.pipeline,
+        r.status.as_str(),
+        r.duration_ms,
+        r.stats.records_read,
+        r.stats.upserted,
+        r.stats.deleted,
+        r.stats.dead_lettered,
+        r.stats.retries
+    );
+    for st in &r.streams {
+        if let Some(e) = &st.error {
+            s.push_str(&format!("  stream {} failed: {e}\n", st.stream));
+        }
+    }
+    if let Some(e) = &r.error {
+        s.push_str(&format!("  error: {e}\n"));
+    }
+    s
+}
+
+fn run_json(r: &syncforge_state::RunRow) -> serde_json::Value {
+    json!({"id": r.id, "pipeline": r.pipeline, "mode": r.mode, "status": r.status, "started_at": r.started_at,
+           "finished_at": r.finished_at, "stats": r.stats, "error": r.error})
+}
+
+fn reconcile(
+    cli: &Cli,
+    cfg: &Config,
+    p: &PipelineConfig,
+    only: Option<&str>,
+    page: usize,
+    show: usize,
+    log: &Logger,
+) -> Result<ExitCode> {
+    let mut source = make_source(&p.source)?;
+    let mut destination = make_destination(&p.destination)?;
+    let log = log.with("pipeline", p.name.as_str());
+    let mut retries = 0;
+    // Holding the run lock keeps a concurrent sync from showing up as differences.
+    retry(&p.retry, &log, "lock", &mut retries, |_| destination.lock(&p.name))?;
+    let mut bindings = Vec::new();
+    for (index, sc) in p.streams.iter().enumerate() {
+        if only.is_some_and(|o| o != sc.destination) {
+            continue;
+        }
+        let schema = retry(&p.retry, &log, "discover", &mut retries, |_| {
+            source.discover(sc, p.mode)
+        })?;
+        bindings.push(StreamBinding {
+            index,
+            config: sc.clone(),
+            schema,
+        });
+    }
+    if bindings.is_empty() {
+        return Err(Error::config(format!(
+            "pipeline {} has no stream {}",
+            p.name,
+            only.unwrap_or("")
+        )));
+    }
+    retry(&p.retry, &log, "prepare", &mut retries, |_| {
+        destination.prepare(&p.name, &bindings)
+    })?;
+    let mut reports: Vec<StreamReport> = Vec::new();
+    for b in &bindings {
+        let started = std::time::Instant::now();
+        let src = source.as_mut();
+        let dst = destination.as_mut();
+        let (mut r1, mut r2) = (0u64, 0u64);
+        let mut s = OrderedScan::new("source", b, page, None, |a, n| {
+            retry(&p.retry, &log, "scan source", &mut r1, |_| src.scan(b, a, n))
+        });
+        let mut d = OrderedScan::new("destination", b, page, None, |a, n| {
+            retry(&p.retry, &log, "scan destination", &mut r2, |_| dst.scan(b, a, n))
+        });
+        let mut samples = Vec::new();
+        let mut rep = compare(&mut s, &mut d, b, |diff, key| {
+            if samples.len() < show {
+                samples.push((diff.as_str().to_string(), key.to_json().to_string()));
+            }
+            Ok(())
+        })?;
+        rep.samples = samples;
+        log.info(
+            "stream reconciled",
+            &[
+                ("stream", b.scope().into()),
+                ("consistent", rep.is_consistent().into()),
+                ("source_rows", rep.source_rows.into()),
+                ("destination_rows", rep.destination_rows.into()),
+                ("missing", rep.missing_in_destination.into()),
+                ("extra", rep.extra_in_destination.into()),
+                ("different", rep.different.into()),
+                ("duration_ms", (started.elapsed().as_millis() as u64).into()),
+            ],
+        );
+        reports.push(rep);
+    }
+    let consistent = reports.iter().all(|r| r.is_consistent());
+    // The stored report has counts only: keys are row data and stay out of the state file.
+    let stored: Vec<_> = reports
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.samples.clear();
+            r
+        })
+        .collect();
+    let mut state = SqliteState::open(&cfg.state)?;
+    state.save_reconciliation(&p.name, consistent, &serde_json::to_value(&stored).unwrap_or_default())?;
+    print(
+        cli,
+        &json!({"pipeline": p.name, "consistent": consistent, "streams": reports}),
+        || {
+            let mut s = String::new();
+            for r in &reports {
+                s.push_str(&format!(
+                    "{}: {} — source {} rows, destination {} rows, matching {}, missing {}, extra {}, different {}\n",
+                    r.stream,
+                    if r.is_consistent() { "CONSISTENT" } else { "DIFFERENT" },
+                    r.source_rows,
+                    r.destination_rows,
+                    r.matching,
+                    r.missing_in_destination,
+                    r.extra_in_destination,
+                    r.different
+                ));
+                for (kind, key) in &r.samples {
+                    s.push_str(&format!("  {kind:<24} key {key}\n"));
+                }
+            }
+            s
+        },
+    );
+    Ok(if consistent {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    })
+}

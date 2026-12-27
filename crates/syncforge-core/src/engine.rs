@@ -38,6 +38,9 @@ pub struct RunReport {
     pub streams: Vec<StreamOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Kind of the error that stopped the whole run (not a single stream), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ErrorKind>,
     pub duration_ms: u64,
 }
 
@@ -112,7 +115,18 @@ impl Engine<'_> {
         for s in &streams {
             stats.add(&s.stats);
         }
-        let failed_streams: Vec<_> = streams.iter().filter(|s| s.error.is_some()).map(|s| s.stream.clone()).collect();
+        let failed_streams: Vec<_> = streams
+            .iter()
+            .filter(|s| s.error.is_some())
+            .map(|s| s.stream.clone())
+            .collect();
+        if let Err(e) = &result {
+            self.log.error(
+                "run failed",
+                &[("error", e.to_string().into()), ("kind", e.kind.as_str().into())],
+            );
+        }
+        let error_kind = result.as_ref().err().map(|e| e.kind);
         let error = match (&result, failed_streams.is_empty()) {
             (Err(e), _) => Some(e.to_string()),
             (Ok(()), false) => Some(format!("stream(s) failed: {}", failed_streams.join(", "))),
@@ -144,6 +158,7 @@ impl Engine<'_> {
             stats,
             streams,
             error,
+            error_kind,
             duration_ms,
         })
     }
@@ -151,11 +166,15 @@ impl Engine<'_> {
     fn run_inner(&mut self, run: i64, opts: RunOptions, outcomes: &mut Vec<StreamOutcome>) -> Result<()> {
         let p = self.pipeline;
         let mut retries = 0;
-        retry(&p.retry, &self.log, "lock", &mut retries, |_| self.destination.lock(&p.name))?;
+        retry(&p.retry, &self.log, "lock", &mut retries, |_| {
+            self.destination.lock(&p.name)
+        })?;
         let mut bindings = Vec::new();
         for (index, sc) in p.streams.iter().enumerate() {
-            let schema = retry(&p.retry, &self.log, "discover", &mut retries, |_| self.source.discover(sc, p.mode))
-                .map_err(|e| e.context(format!("stream {}", sc.source)))?;
+            let schema = retry(&p.retry, &self.log, "discover", &mut retries, |_| {
+                self.source.discover(sc, p.mode)
+            })
+            .map_err(|e| e.context(format!("stream {}", sc.source)))?;
             bindings.push(StreamBinding {
                 index,
                 config: sc.clone(),
@@ -176,10 +195,7 @@ impl Engine<'_> {
             if let Err(e) = &res {
                 log.error(
                     "stream failed",
-                    &[
-                        ("error", e.to_string().into()),
-                        ("kind", e.kind.as_str().into()),
-                    ],
+                    &[("error", e.to_string().into()), ("kind", e.kind.as_str().into())],
                 );
             } else {
                 log.info(
@@ -301,17 +317,24 @@ impl Engine<'_> {
         stats: &mut RunStats,
     ) -> Result<()> {
         let p = self.pipeline;
-        let phase = stored.as_ref().and_then(|s| s.get("phase")).and_then(|v| v.as_str()).unwrap_or("");
-        let epoch = stored.as_ref().and_then(|s| s.get("epoch")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let phase = stored
+            .as_ref()
+            .and_then(|s| s.get("phase"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let epoch = stored
+            .as_ref()
+            .and_then(|s| s.get("epoch"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let (epoch, mut committed) = match (phase, &stored) {
             ("copy" | "sweep", Some(s)) => (epoch, s.clone()),
             ("complete", _) | ("", None) => (epoch + 1, Position(json!({"phase": "copy", "epoch": epoch + 1}))),
             _ => {
-                return Err(Error::state(format!(
-                    "unrecognized full-mode checkpoint for stream {}",
-                    b.scope()
-                ))
-                .with_hint("run with --resync to start over"));
+                return Err(
+                    Error::state(format!("unrecognized full-mode checkpoint for stream {}", b.scope()))
+                        .with_hint("run with --resync to start over"),
+                );
             }
         };
         if phase != "sweep" {
@@ -518,7 +541,10 @@ impl Engine<'_> {
 
 fn key_from_json(b: &StreamBinding, vals: &[serde_json::Value]) -> Result<Key> {
     if vals.len() != b.schema.key.len() {
-        return Err(Error::state(format!("checkpoint key of {} has the wrong arity", b.scope())));
+        return Err(Error::state(format!(
+            "checkpoint key of {} has the wrong arity",
+            b.scope()
+        )));
     }
     vals.iter()
         .zip(&b.schema.key)

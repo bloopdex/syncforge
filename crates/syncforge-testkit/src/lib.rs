@@ -53,12 +53,25 @@ impl PgCluster {
         let out = Command::new(bin.join(exe("initdb")))
             .arg("-D")
             .arg(&data)
-            .args(["-U", "postgres", "-A", "trust", "-E", "UTF8", "--no-locale", "--no-sync"])
+            .args([
+                "-U",
+                "postgres",
+                "-A",
+                "trust",
+                "-E",
+                "UTF8",
+                "--no-locale",
+                "--no-sync",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .output()
             .expect("run initdb");
-        assert!(out.status.success(), "initdb failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "initdb failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let cluster = PgCluster {
             bin,
             dir,
@@ -162,6 +175,22 @@ impl PgCluster {
             &format!("SELECT coalesce(md5(string_agg(r::text, '|' ORDER BY r::text)), 'empty') FROM ({query}) r"),
         )
         .unwrap()
+    }
+
+    /// Creates a login role that must authenticate with SCRAM over TCP (other users keep `trust`).
+    pub fn add_password_user(&self, user: &str, password: &str) {
+        self.exec(
+            "postgres",
+            &format!(
+                "CREATE ROLE \"{user}\" LOGIN SUPERUSER PASSWORD '{}'",
+                password.replace('\'', "''")
+            ),
+        );
+        let hba = self.data_dir().join("pg_hba.conf");
+        let old = std::fs::read_to_string(&hba).expect("read pg_hba.conf");
+        std::fs::write(&hba, format!("host all {user} 127.0.0.1/32 scram-sha-256\n{old}")).expect("write pg_hba.conf");
+        self.exec("postgres", "SELECT pg_reload_conf()");
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
     pub fn log(&self) -> String {

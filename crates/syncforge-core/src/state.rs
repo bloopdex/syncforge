@@ -1,8 +1,8 @@
 //! The state-store contract: execution history, mirrored checkpoints, dead letters. Implemented by
 //! `syncforge-state` (SQLite); an in-memory implementation exists for engine unit tests.
 
-use crate::connector::Position;
 use crate::Result;
+use crate::connector::Position;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,7 +74,8 @@ pub struct MemoryState {
 
 impl StateStore for MemoryState {
     fn start_run(&mut self, pipeline: &str, _mode: &str) -> Result<i64> {
-        self.runs.push((pipeline.into(), RunStatus::Running, RunStats::default(), None));
+        self.runs
+            .push((pipeline.into(), RunStatus::Running, RunStats::default(), None));
         Ok(self.runs.len() as i64)
     }
     fn finish_run(&mut self, run: i64, status: RunStatus, stats: &RunStats, error: Option<&str>) -> Result<()> {
@@ -88,7 +89,8 @@ impl StateStore for MemoryState {
         Ok(self.checkpoints.get(&(pipeline.into(), scope.into())).cloned())
     }
     fn save_checkpoint(&mut self, pipeline: &str, scope: &str, position: &Position, _run: i64) -> Result<()> {
-        self.checkpoints.insert((pipeline.into(), scope.into()), position.clone());
+        self.checkpoints
+            .insert((pipeline.into(), scope.into()), position.clone());
         Ok(())
     }
     fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()> {

@@ -39,8 +39,10 @@ pub(crate) fn describe(client: &mut Client, name: &str, context: &str) -> Result
         )
         .map_err(|e| pg_error(e, context))?;
     let Some(rel) = rel else {
-        return Err(Error::schema(format!("{context}: table {name} does not exist (or is not a table)"))
-            .with_hint("names are case-sensitive; write schema.table, e.g. public.orders"));
+        return Err(
+            Error::schema(format!("{context}: table {name} does not exist (or is not a table)"))
+                .with_hint("names are case-sensitive; write schema.table, e.g. public.orders"),
+        );
     };
     let oid: i64 = rel.get(0);
     let qualified = TableName {

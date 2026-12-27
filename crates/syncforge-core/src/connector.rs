@@ -1,9 +1,9 @@
 //! The connector contract (docs/connectors.md). Core depends only on these traits; connector crates implement
 //! them. Every method's guarantees are part of the contract and exercised by the contract test suite.
 
+use crate::Result;
 use crate::config::{Mode, StreamConfig};
 use crate::model::{Change, Key, Record, Schema};
-use crate::Result;
 
 /// A connector-defined, totally ordered source position, serialized as JSON. Only the connector that produced a
 /// position interprets it; the engine stores and passes it back unchanged.
@@ -62,7 +62,12 @@ pub trait Source: Send {
 
     /// Turns a stored checkpoint (or none) into the position a new run starts reading from. Incremental sources
     /// apply their lookback window here. The default resumes exactly.
-    fn resume_position(&mut self, _binding: &StreamBinding, _mode: Mode, stored: Option<&Position>) -> Result<Position> {
+    fn resume_position(
+        &mut self,
+        _binding: &StreamBinding,
+        _mode: Mode,
+        stored: Option<&Position>,
+    ) -> Result<Position> {
         Ok(stored.cloned().unwrap_or_else(Position::start))
     }
 

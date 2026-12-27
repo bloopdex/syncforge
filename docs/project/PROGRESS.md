@@ -26,3 +26,4 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 | # | Found by | Defect | Fix | Regression test |
 |---|---|---|---|---|
 | D1 | first PG round-trip test | A JSON `null` in a json/jsonb column was written as SQL NULL (`jsonb_populate_record` maps JSON null to SQL NULL) — silent data change | json/jsonb columns travel as JSON text and are cast with `(e->>col)::type` | `syncforge-postgres` `text_keys_page_in_bytewise_order_and_round_trip_every_type` (row 'B') |
+| D2 | E2E `concurrent_runner_is_refused`, `credentials_never_leak…` | Run-level failures (lock refused, authentication failure during discovery) were only in the stdout report, never in the stderr log | Engine logs `run failed` with error and kind | both E2E tests assert on stderr |

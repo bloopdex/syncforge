@@ -101,7 +101,10 @@ fn replaying_a_batch_changes_nothing() {
     pg.create_database("src");
     pg.create_database("dst");
     let ddl = "CREATE TABLE t (id int PRIMARY KEY, v text);";
-    pg.exec("src", &format!("{ddl} INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 50) g;"));
+    pg.exec(
+        "src",
+        &format!("{ddl} INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 50) g;"),
+    );
     pg.exec("dst", ddl);
     let mut src = PgSource::new(ep(&pg, "src"));
     let b = bind(&mut src, stream("t"), Mode::Full);
@@ -154,12 +157,23 @@ fn incremental_pages_by_cursor_then_key_and_rewinds_on_resume() {
     let p2 = src.read(&b, Mode::Incremental, &p1.next, 1).unwrap();
     let p3 = src.read(&b, Mode::Incremental, &p2.next, 5).unwrap();
     let ids = |r: &syncforge_core::connector::ReadBatch| {
-        r.changes.iter().map(|c| (c.record.values[0].clone(), c.op)).collect::<Vec<_>>()
+        r.changes
+            .iter()
+            .map(|c| (c.record.values[0].clone(), c.op))
+            .collect::<Vec<_>>()
     };
     use syncforge_core::model::Value::Int;
     assert_eq!(ids(&p1), vec![(Int(1), Op::Upsert)]);
-    assert_eq!(ids(&p2), vec![(Int(2), Op::Upsert)], "same cursor value continues by key");
-    assert_eq!(ids(&p3), vec![(Int(3), Op::Delete)], "soft-deleted rows become deletes; NULL cursors are skipped");
+    assert_eq!(
+        ids(&p2),
+        vec![(Int(2), Op::Upsert)],
+        "same cursor value continues by key"
+    );
+    assert_eq!(
+        ids(&p3),
+        vec![(Int(3), Op::Delete)],
+        "soft-deleted rows become deletes; NULL cursors are skipped"
+    );
     assert!(p3.exhausted);
     // A new run rewinds 60 s before the stored cursor: row 3 (at 00:10) is re-read, rows at 00:00 are not.
     let resumed = src.resume_position(&b, Mode::Incremental, Some(&p3.next)).unwrap();
@@ -217,9 +231,20 @@ fn invalid_values_are_record_errors_and_roll_back_the_batch() {
     let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
     let e = d.apply("p", "d", &b, &batch.changes, &batch.next).unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidRecord, "{e}");
-    assert!(!e.message.contains("far too long"), "row values must not appear in errors: {e}");
-    assert_eq!(pg.scalar_i64("postgres", "SELECT count(*) FROM d"), 0, "the whole batch rolled back");
-    assert_eq!(d.read_checkpoint("p", "d").unwrap(), None, "the checkpoint did not advance");
+    assert!(
+        !e.message.contains("far too long"),
+        "row values must not appear in errors: {e}"
+    );
+    assert_eq!(
+        pg.scalar_i64("postgres", "SELECT count(*) FROM d"),
+        0,
+        "the whole batch rolled back"
+    );
+    assert_eq!(
+        d.read_checkpoint("p", "d").unwrap(),
+        None,
+        "the checkpoint did not advance"
+    );
     let _ = Key(vec![]);
 }
 
@@ -236,7 +261,10 @@ fn unreachable_server_is_a_transient_connection_error() {
 fn ep_unreachable() -> Endpoint {
     Endpoint {
         kind: "postgres".into(),
-        url: Some(format!("postgres://postgres@127.0.0.1:{}/x", syncforge_testkit::free_port())),
+        url: Some(format!(
+            "postgres://postgres@127.0.0.1:{}/x",
+            syncforge_testkit::free_port()
+        )),
         path: None,
         password: None,
         tls: TlsMode::Disable,
@@ -245,4 +273,3 @@ fn ep_unreachable() -> Endpoint {
         statement_timeout: Duration::from_secs(5),
     }
 }
-

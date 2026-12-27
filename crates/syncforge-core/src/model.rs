@@ -147,7 +147,9 @@ impl Value {
             (LogicalType::Int, Value::Int(i)) => Value::Int(i),
             (LogicalType::Float, Value::Float(f)) => Value::Float(f),
             (LogicalType::Float, Value::Int(i)) => Value::Float(i as f64),
-            (LogicalType::Float, Value::Text(s)) => Value::Float(parse_float(&s).ok_or_else(|| mismatch(&Value::Text(s)))?),
+            (LogicalType::Float, Value::Text(s)) => {
+                Value::Float(parse_float(&s).ok_or_else(|| mismatch(&Value::Text(s)))?)
+            }
             (LogicalType::Decimal, Value::Decimal(s) | Value::Text(s)) => Value::Decimal(s),
             (LogicalType::Decimal, Value::Int(i)) => Value::Decimal(i.to_string()),
             (LogicalType::Text, Value::Text(s)) => Value::Text(s),
@@ -179,16 +181,9 @@ impl Value {
             (Value::Decimal(a), Value::Decimal(b)) => cmp_decimal(a, b),
             (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
             (Value::Json(a), Value::Json(b)) => a.to_string().cmp(&b.to_string()),
-            (
-                Value::Other {
-                    type_name: ta,
-                    text: a,
-                },
-                Value::Other {
-                    type_name: tb,
-                    text: b,
-                },
-            ) => ta.cmp(tb).then_with(|| a.cmp(b)),
+            (Value::Other { type_name: ta, text: a }, Value::Other { type_name: tb, text: b }) => {
+                ta.cmp(tb).then_with(|| a.cmp(b))
+            }
             (a, b) if a.rank() == b.rank() => a.to_text().cmp(&b.to_text()),
             (a, b) => a.rank().cmp(&b.rank()),
         }
@@ -239,7 +234,7 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -291,7 +286,11 @@ pub fn cmp_decimal(a: &str, b: &str) -> Ordering {
             if na != nb {
                 return if na { Ordering::Less } else { Ordering::Greater };
             }
-            let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(ib)).then_with(|| fa.cmp(fb));
+            let mag = ia
+                .len()
+                .cmp(&ib.len())
+                .then_with(|| ia.cmp(ib))
+                .then_with(|| fa.cmp(fb));
             if na { mag.reverse() } else { mag }
         }
     }

@@ -164,7 +164,11 @@ impl Destination for PgDestination {
                 types.push(d.column.ty.clone());
             }
             let key = b.schema.key_names();
-            if !info.unique_keys.iter().any(|u| u.len() == key.len() && key.iter().all(|k| u.iter().any(|c| c == k))) {
+            if !info
+                .unique_keys
+                .iter()
+                .any(|u| u.len() == key.len() && key.iter().all(|k| u.iter().any(|c| c == k)))
+            {
                 return Err(Error::schema(format!(
                     "{at} has no primary key or unique index on exactly ({})",
                     key.join(", ")
@@ -180,11 +184,14 @@ impl Destination for PgDestination {
                     )));
                 }
             }
-            self.tables.insert(b.scope().to_string(), DestTable {
+            self.tables.insert(
+                b.scope().to_string(),
+                DestTable {
                     info,
                     types,
                     json_native,
-                });
+                },
+            );
         }
         Ok(())
     }
@@ -217,7 +224,12 @@ impl Destination for PgDestination {
         let tbl = &t.info.qualified;
         let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
         let key_cols: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
-        let non_key: Vec<&String> = cols.iter().enumerate().filter(|(i, _)| !b.schema.key.contains(i)).map(|(_, c)| c).collect();
+        let non_key: Vec<&String> = cols
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !b.schema.key.contains(i))
+            .map(|(_, c)| c)
+            .collect();
         let select: Vec<String> = b
             .schema
             .columns
@@ -264,10 +276,14 @@ impl Destination for PgDestination {
             for (op, seg) in segments(changes, &b.schema) {
                 match op {
                     Op::Upsert => {
-                        stats.upserted += tx.execute(&upsert_sql, &[&payload(b, &t.json_native, seg, false)]).map_err(|e| pg_error(e, ctx))?;
+                        stats.upserted += tx
+                            .execute(&upsert_sql, &[&payload(b, &t.json_native, seg, false)])
+                            .map_err(|e| pg_error(e, ctx))?;
                     }
                     Op::Delete => {
-                        stats.deleted += tx.execute(&delete_sql, &[&payload(b, &t.json_native, seg, true)]).map_err(|e| pg_error(e, ctx))?;
+                        stats.deleted += tx
+                            .execute(&delete_sql, &[&payload(b, &t.json_native, seg, true)])
+                            .map_err(|e| pg_error(e, ctx))?;
                     }
                 }
             }
@@ -303,7 +319,12 @@ impl Destination for PgDestination {
             b.schema
                 .key
                 .iter()
-                .map(|&i| collated(&format!("{a}.{}", quote_ident(&b.schema.columns[i].name)), &b.schema.columns[i].ty))
+                .map(|&i| {
+                    collated(
+                        &format!("{a}.{}", quote_ident(&b.schema.columns[i].name)),
+                        &b.schema.columns[i].ty,
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };

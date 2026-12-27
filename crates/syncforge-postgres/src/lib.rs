@@ -25,7 +25,10 @@ const SESSION: &str = "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET Int
                        SET extra_float_digits = 3; SET bytea_output = 'hex'";
 
 pub(crate) fn connect(ep: &Endpoint, read_only: bool) -> Result<Client> {
-    let url = ep.url.as_deref().ok_or_else(|| Error::config("postgres endpoint without url"))?;
+    let url = ep
+        .url
+        .as_deref()
+        .ok_or_else(|| Error::config("postgres endpoint without url"))?;
     let mut cfg = Config::from_str(url).map_err(|e| Error::config(format!("invalid postgres url: {e}")))?;
     cfg.application_name("syncforge").connect_timeout(ep.connect_timeout);
     // The password exists only inside this Config; it is never formatted, logged or stored.
