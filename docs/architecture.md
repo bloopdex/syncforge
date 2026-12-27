@@ -71,7 +71,7 @@ checkpoint ← resolve(destination.read_checkpoint, state.checkpoint)   §4.2
 loop:
     batch ← source.read(stream, checkpoint, batch_size)        read-only on the source
     if batch empty: done
-    destination.apply(batch.changes, batch.next)               data + checkpoint in ONE transaction
+    destination.apply(transform(batch.changes), batch.next)    data + checkpoint in ONE transaction
         ↳ invalid record: bisect the batch, apply the valid part, dead-letter or stop (on_invalid)
     state.save_checkpoint(stream, batch.next)                  mirror; the destination copy is authoritative
     checkpoint ← batch.next
@@ -94,6 +94,11 @@ stream phase loop:
 
 `Destination::apply` takes every stream binding of the pipeline; `Change::stream` indexes them, so one batch can
 mix streams. Full and incremental batches carry one stream.
+
+Transforms (`core::transform`, configured per stream) sit between the two: each upsert is filtered (a rejected
+row becomes a delete of its key), masked and renamed. The destination is prepared and written with the
+transformed binding; the source is read with the original one. Reconciliation applies the same transform to the
+source side.
 
 Retries: `Connection` and `Timeout` errors are retried with capped exponential backoff and jitter
 (`retry.max_attempts`, default 5). Before retrying an apply whose commit outcome is unknown (the connection broke

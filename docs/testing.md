@@ -77,6 +77,7 @@ Other behavior with dedicated tests:
 - Cross-engine PostgreSQL → SQLite: `postgres_to_sqlite_cross_engine`.
 - Enum and `char` keys: `enum_and_char_keys_page_and_scan`.
 - Boolean soft deletes: `boolean_soft_delete_flag_deletes_only_true_rows`.
+- Transforms (filter, mask, rename) in every mode, with reconcile and a changed transform: `transforms_filter_mask_and_rename_in_every_mode`.
 
 ## Tested environments
 

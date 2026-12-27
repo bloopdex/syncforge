@@ -37,6 +37,7 @@ fn stream(src: &str, dst: &str, cursor: Option<&str>) -> StreamConfig {
         lookback: Some(Duration::ZERO),
         delete_missing: false,
         soft_delete_column: None,
+        transform: Default::default(),
     }
 }
 
@@ -50,6 +51,7 @@ fn pipeline(name: &str, src: Endpoint, dst: Endpoint, mode: Mode, batch: usize, 
         on_invalid: OnInvalid::Fail,
         retry: RetryPolicy::default(),
         cdc: None,
+        mask_key: None,
         streams: vec![s],
     }
 }
@@ -65,15 +67,9 @@ impl Bench {
         let mut src = PgSource::new(p.source.clone());
         let mut state = SqliteState::open(&self.dir.path().join("state.db")).unwrap();
         let t = Instant::now();
-        let r = Engine {
-            pipeline: p,
-            source: &mut src,
-            destination: dst,
-            state: &mut state,
-            log: self.log.clone(),
-        }
-        .run(RunOptions::default())
-        .unwrap();
+        let r = Engine::new(p, &mut src, dst, &mut state, self.log.clone())
+            .run(RunOptions::default())
+            .unwrap();
         let el = t.elapsed();
         assert!(r.error.is_none(), "benchmark run failed: {:?}", r.error);
         (el, serde_json::to_value(&r.stats).unwrap())
@@ -220,7 +216,7 @@ fn main() {
         let t = Instant::now();
         let mut ss = OrderedScan::new("source", &bind, 5000, None, |a, k| s.scan(&bind, a, k));
         let mut ds = OrderedScan::new("destination", &bind, 5000, None, |a, k| d.scan(&bind, a, k));
-        let rep = compare(&mut ss, &mut ds, &bind, |_, _| Ok(())).unwrap();
+        let rep = compare(&mut ss, &mut ds, &bind, &Default::default(), |_, _| Ok(())).unwrap();
         report("reconcile_pg_pg", n, t.elapsed(), serde_json::to_value(&rep).unwrap());
     }
     if want("sqlite") {

@@ -14,12 +14,17 @@ options, exit codes, `--json` output fields) are the public interface.
 - `syncforge drop-slot` removes a CDC pipeline's replication slot.
 - Schema-change detection: an `incremental` or `cdc` run that finds a new or retyped source column stops before
   reading, until `--resync` (or the old columns are listed under `columns:`).
+- Per-stream `transform:` with `filter` (rows that stop matching are deleted), `mask` (`hash`: keyed BLAKE3;
+  `redact`: NULL) and `rename`, applied in every mode and by `reconcile`. Pipeline-level `mask_key_env` /
+  `mask_key_file`. A changed transform stops `incremental`/`cdc` runs until `--resync`.
 
 ### Changed
 - Connector contract: `Destination::apply` takes all of the pipeline's stream bindings, and `Change::stream`
   selects one, so a batch can span streams. `Source` gained `cdc_start`, `cdc_read` and `cdc_drop` (default:
   unsupported).
 - State store schema version 2 (adds `stream_columns`); older state files are migrated on open.
+- Library: `Engine::new` replaces building `Engine` as a struct literal; `reconcile::compare` takes the stream's
+  transform.
 - In `mode: cdc`, `cursor`, `lookback_secs` and `soft_delete_column` are rejected (the log carries every change).
 
 ## [1.0.0] — 2026-12-27

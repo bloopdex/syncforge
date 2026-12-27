@@ -372,13 +372,7 @@ fn run_pipeline(cfg: &Config, p: &PipelineConfig, resync: bool, log: &Logger) ->
     let mut source = make_source(&p.source)?;
     let mut destination = make_destination(&p.destination)?;
     let mut state = SqliteState::open(&cfg.state)?;
-    let mut engine = Engine {
-        pipeline: p,
-        source: source.as_mut(),
-        destination: destination.as_mut(),
-        state: &mut state,
-        log: log.clone(),
-    };
+    let mut engine = Engine::new(p, source.as_mut(), destination.as_mut(), &mut state, log.clone());
     engine.run(RunOptions { resync })
 }
 
@@ -447,11 +441,12 @@ fn reconcile(
             only.unwrap_or("")
         )));
     }
+    let (transforms, dest) = syncforge_core::transform::outputs(p, &bindings)?;
     retry(&p.retry, &log, "prepare", &mut retries, |_| {
-        destination.prepare(&p.name, &bindings)
+        destination.prepare(&p.name, &dest)
     })?;
     let mut reports: Vec<StreamReport> = Vec::new();
-    for b in &bindings {
+    for ((b, db), t) in bindings.iter().zip(&dest).zip(&transforms) {
         let started = std::time::Instant::now();
         let src = source.as_mut();
         let dst = destination.as_mut();
@@ -460,10 +455,10 @@ fn reconcile(
             retry(&p.retry, &log, "scan source", &mut r1, |_| src.scan(b, a, n))
         });
         let mut d = OrderedScan::new("destination", b, page, None, |a, n| {
-            retry(&p.retry, &log, "scan destination", &mut r2, |_| dst.scan(b, a, n))
+            retry(&p.retry, &log, "scan destination", &mut r2, |_| dst.scan(db, a, n))
         });
         let mut samples = Vec::new();
-        let mut rep = compare(&mut s, &mut d, b, |diff, key| {
+        let mut rep = compare(&mut s, &mut d, b, t, |diff, key| {
             if samples.len() < show {
                 samples.push((diff.as_str().to_string(), key.to_json().to_string()));
             }

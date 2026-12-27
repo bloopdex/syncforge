@@ -4,6 +4,7 @@
 
 use crate::connector::StreamBinding;
 use crate::model::{Key, Record};
+use crate::transform::Transform;
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -114,11 +115,13 @@ impl StreamReport {
     }
 }
 
-/// Merges both sides in key order, calling `on_diff` for every discrepancy.
+/// Merges both sides in key order, calling `on_diff` for every discrepancy. Source rows go through the stream's
+/// `transform` first: rows its filter rejects are not expected at the destination.
 pub fn compare(
     source: &mut OrderedScan<'_>,
     destination: &mut OrderedScan<'_>,
     binding: &StreamBinding,
+    transform: &Transform,
     mut on_diff: impl FnMut(Diff, &Key) -> Result<()>,
 ) -> Result<StreamReport> {
     let mut rep = StreamReport {
@@ -126,6 +129,9 @@ pub fn compare(
         ..Default::default()
     };
     loop {
+        while source.peek()?.is_some_and(|r| !transform.keep(r)) {
+            source.next_record()?;
+        }
         let s_key = source.peek()?.map(|r| r.key(&binding.schema));
         let d_key = destination.peek()?.map(|r| r.key(&binding.schema));
         let ord = match (&s_key, &d_key) {
@@ -148,7 +154,7 @@ pub fn compare(
                 on_diff(Diff::ExtraInDestination, d_key.as_ref().unwrap())?;
             }
             Ordering::Equal => {
-                let s = source.next_record()?.unwrap();
+                let s = transform.record(&source.next_record()?.unwrap());
                 let d = destination.next_record()?.unwrap();
                 rep.source_rows += 1;
                 rep.destination_rows += 1;
@@ -184,6 +190,7 @@ mod tests {
                 lookback: None,
                 delete_missing: false,
                 soft_delete_column: None,
+                transform: Default::default(),
             },
             schema: Schema {
                 columns: vec![
@@ -235,7 +242,7 @@ mod tests {
             let b = binding();
             let mut s = OrderedScan::new("source", &b, page, None, pager(&src));
             let mut d = OrderedScan::new("destination", &b, page, None, pager(&dst));
-            let rep = compare(&mut s, &mut d, &b, |_, _| Ok(())).unwrap();
+            let rep = compare(&mut s, &mut d, &b, &Transform::default(), |_, _| Ok(())).unwrap();
             let missing = src.keys().filter(|k| !dst.contains_key(k)).count() as u64;
             let extra = dst.keys().filter(|k| !src.contains_key(k)).count() as u64;
             let diff = src.iter().filter(|(k, v)| dst.get(k).is_some_and(|w| w != *v)).count() as u64;

@@ -10,9 +10,12 @@ use crate::log::Logger;
 use crate::model::{Change, Key, Op, value_from_json};
 use crate::reconcile::OrderedScan;
 use crate::state::{DeadLetter, RunStats, RunStatus, StateStore};
+use crate::transform::{Transform, outputs};
 use crate::{Error, ErrorKind, Result, failpoint};
 use serde_json::json;
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The checkpoint scope of a CDC pipeline's change log position (stream scopes are destination table names).
@@ -53,6 +56,33 @@ pub struct Engine<'a> {
     pub destination: &'a mut dyn Destination,
     pub state: &'a mut dyn StateStore,
     pub log: Logger,
+    /// What the destination sees: each stream's transform and its destination-side binding (set per run).
+    out: Arc<Output>,
+}
+
+#[derive(Default)]
+struct Output {
+    transforms: Vec<Transform>,
+    bindings: Vec<StreamBinding>,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(
+        pipeline: &'a PipelineConfig,
+        source: &'a mut dyn Source,
+        destination: &'a mut dyn Destination,
+        state: &'a mut dyn StateStore,
+        log: Logger,
+    ) -> Self {
+        Engine {
+            pipeline,
+            source,
+            destination,
+            state,
+            log,
+            out: Arc::default(),
+        }
+    }
 }
 
 /// Runs `op` with capped exponential backoff while it fails transiently.
@@ -184,8 +214,14 @@ impl Engine<'_> {
                 schema,
             });
         }
+        let (transforms, dest) = outputs(p, &bindings)?;
+        self.out = Arc::new(Output {
+            transforms,
+            bindings: dest,
+        });
+        let out = Arc::clone(&self.out);
         retry(&p.retry, &self.log, "prepare", &mut retries, |_| {
-            self.destination.prepare(&p.name, &bindings)
+            self.destination.prepare(&p.name, &out.bindings)
         })?;
         if p.mode == Mode::Cdc {
             let log = self.log.with("stream", CDC_SCOPE);
@@ -210,7 +246,7 @@ impl Engine<'_> {
             retries = 0;
             let res = self
                 .check_columns(b, opts, &log)
-                .and_then(|_| self.sync_stream(run, &bindings, b, opts, &log, &mut stats));
+                .and_then(|_| self.sync_stream(run, b, opts, &log, &mut stats));
             if let Err(e) = &res {
                 log.error(
                     "stream failed",
@@ -240,17 +276,31 @@ impl Engine<'_> {
     /// `--resync`. Full mode copies every row each run and needs no check.
     fn check_columns(&mut self, b: &StreamBinding, opts: RunOptions, log: &Logger) -> Result<()> {
         let p = self.pipeline;
-        let cur: Vec<String> = b
+        let mut cur: Vec<String> = b
             .schema
             .columns
             .iter()
             .map(|c| format!("{}:{}", c.name, c.ty.name()))
             .collect();
+        // Rows already written carry the transform of their time, so a changed transform is a schema change too.
+        if !b.config.transform.is_empty() {
+            let fp = blake3::hash(b.config.transform.fingerprint().as_bytes()).to_hex();
+            cur.push(format!("@transform:{}", &fp[..16]));
+        }
         let prev = self.state.stream_columns(&p.name, b.scope())?;
         if let Some(prev) = &prev
             && p.mode != Mode::Full
             && !opts.resync
         {
+            let transform = |v: &[String]| v.iter().find(|c| c.starts_with('@')).cloned();
+            if transform(prev) != transform(&cur) {
+                return Err(Error::schema(format!(
+                    "stream {}: its transform changed since the last run, and rows synchronized before were \
+                     written with the previous one",
+                    b.scope()
+                ))
+                .with_hint("run with --resync to rewrite every row, or restore the previous transform"));
+            }
             let name = |c: &String| c.rsplit_once(':').map_or(c.clone(), |(n, _)| n.to_string());
             let new: Vec<String> = cur.iter().filter(|c| !prev.contains(c)).map(name).collect();
             if !new.is_empty() {
@@ -327,7 +377,6 @@ impl Engine<'_> {
     fn sync_stream(
         &mut self,
         run: i64,
-        bindings: &[StreamBinding],
         b: &StreamBinding,
         opts: RunOptions,
         log: &Logger,
@@ -335,8 +384,8 @@ impl Engine<'_> {
     ) -> Result<()> {
         let stored = self.resolve_checkpoint(b.scope(), opts, log, stats)?;
         match self.pipeline.mode {
-            Mode::Incremental => self.sync_incremental(run, bindings, b, stored, log, stats),
-            Mode::Full => self.sync_full(run, bindings, b, stored, log, stats),
+            Mode::Incremental => self.sync_incremental(run, b, stored, log, stats),
+            Mode::Full => self.sync_full(run, b, stored, log, stats),
             Mode::Cdc => Err(Error::internal("cdc pipelines are synchronized as a whole")),
         }
     }
@@ -378,7 +427,7 @@ impl Engine<'_> {
                 })?;
                 log.info("change log started; taking the snapshot", &[]);
                 let first = Position(json!({"phase": "snapshot", "log": start.0, "done": []}));
-                self.commit(run, bindings, CDC_SCOPE, &[], &Position::start(), &first, log, stats)?;
+                self.commit(run, CDC_SCOPE, &[], &Position::start(), &first, log, stats)?;
                 first
             }
         };
@@ -395,7 +444,7 @@ impl Engine<'_> {
                 let mut bstats = RunStats::default();
                 let res = self
                     .resolve_checkpoint(b.scope(), RunOptions::default(), &blog, &mut bstats)
-                    .and_then(|stored| self.sync_full(run, bindings, b, stored, &blog, &mut bstats));
+                    .and_then(|stored| self.sync_full(run, b, stored, &blog, &mut bstats));
                 outcomes.push(StreamOutcome {
                     stream: b.scope().to_string(),
                     stats: bstats,
@@ -404,11 +453,11 @@ impl Engine<'_> {
                 res.map_err(|e| e.context(format!("snapshot of {}", b.scope())))?;
                 done.push(b.scope().to_string());
                 let next = Position(json!({"phase": "snapshot", "log": pos.get("log"), "done": done}));
-                self.commit(run, bindings, CDC_SCOPE, &[], &pos, &next, log, stats)?;
+                self.commit(run, CDC_SCOPE, &[], &pos, &next, log, stats)?;
                 pos = next;
             }
             let next = Position(json!({"phase": "stream", "log": pos.get("log")}));
-            self.commit(run, bindings, CDC_SCOPE, &[], &pos, &next, log, stats)?;
+            self.commit(run, CDC_SCOPE, &[], &pos, &next, log, stats)?;
             pos = next;
             log.info("snapshot complete; applying the change log", &[]);
         }
@@ -428,7 +477,7 @@ impl Engine<'_> {
             if batch.next != from {
                 let next = Position(json!({"phase": "stream", "log": batch.next.0}));
                 stats.records_read += batch.changes.len() as u64;
-                self.commit(run, bindings, CDC_SCOPE, &batch.changes, &pos, &next, log, stats)?;
+                self.commit(run, CDC_SCOPE, &batch.changes, &pos, &next, log, stats)?;
                 pos = next;
             }
             from = batch.next;
@@ -441,7 +490,6 @@ impl Engine<'_> {
     fn sync_incremental(
         &mut self,
         run: i64,
-        bindings: &[StreamBinding],
         b: &StreamBinding,
         stored: Option<Position>,
         log: &Logger,
@@ -457,16 +505,7 @@ impl Engine<'_> {
             failpoint::hit("after_read")?;
             if !batch.changes.is_empty() {
                 stats.records_read += batch.changes.len() as u64;
-                self.commit(
-                    run,
-                    bindings,
-                    b.scope(),
-                    &batch.changes,
-                    &committed,
-                    &batch.next,
-                    log,
-                    stats,
-                )?;
+                self.commit(run, b.scope(), &batch.changes, &committed, &batch.next, log, stats)?;
                 committed = batch.next.clone();
             }
             pos = batch.next;
@@ -482,7 +521,6 @@ impl Engine<'_> {
     fn sync_full(
         &mut self,
         run: i64,
-        bindings: &[StreamBinding],
         b: &StreamBinding,
         stored: Option<Position>,
         log: &Logger,
@@ -528,7 +566,7 @@ impl Engine<'_> {
                 };
                 let next = Position(next_phase);
                 stats.records_read += batch.changes.len() as u64;
-                self.commit(run, bindings, b.scope(), &batch.changes, &committed, &next, log, stats)?;
+                self.commit(run, b.scope(), &batch.changes, &committed, &next, log, stats)?;
                 committed = next;
                 pos = batch.next;
                 if batch.exhausted {
@@ -537,7 +575,7 @@ impl Engine<'_> {
             }
         }
         if committed.get("phase").and_then(|v| v.as_str()) == Some("sweep") {
-            self.sweep(run, bindings, b, &mut committed, epoch, log, stats)?;
+            self.sweep(run, b, &mut committed, epoch, log, stats)?;
         }
         Ok(())
     }
@@ -548,7 +586,6 @@ impl Engine<'_> {
     fn sweep(
         &mut self,
         run: i64,
-        bindings: &[StreamBinding],
         b: &StreamBinding,
         committed: &mut Position,
         epoch: u64,
@@ -561,9 +598,10 @@ impl Engine<'_> {
             _ => None,
         };
         let page = p.batch_size;
+        let out = Arc::clone(&self.out);
         loop {
             let dest_page = retry(&p.retry, log, "scan destination", &mut stats.retries, |_| {
-                self.destination.scan(b, after.as_ref(), page)
+                self.destination.scan(&out.bindings[b.index], after.as_ref(), page)
             })?;
             let last_page = dest_page.len() < page;
             // The merge below deletes every destination key it does not find at the source, so a destination that
@@ -584,7 +622,7 @@ impl Engine<'_> {
             }
             let Some(hi) = dest_page.last().map(|r| r.key(&b.schema)) else {
                 let done = Position(json!({"phase": "complete", "epoch": epoch}));
-                self.commit(run, bindings, b.scope(), &[], committed, &done, log, stats)?;
+                self.commit(run, b.scope(), &[], committed, &done, log, stats)?;
                 *committed = done;
                 return Ok(());
             };
@@ -626,7 +664,7 @@ impl Engine<'_> {
             if !missing.is_empty() {
                 log.info("deleting rows missing at the source", &[("rows", missing.len().into())]);
             }
-            self.commit(run, bindings, b.scope(), &missing, committed, &next, log, stats)?;
+            self.commit(run, b.scope(), &missing, committed, &next, log, stats)?;
             *committed = next;
             if last_page {
                 return Ok(());
@@ -635,13 +673,12 @@ impl Engine<'_> {
         }
     }
 
-    /// Applies one batch and advances the checkpoint of `scope`, isolating invalid records when the policy
-    /// allows. `Change::stream` indexes `bindings`.
+    /// Transforms and applies one batch of source changes and advances the checkpoint of `scope`, isolating
+    /// invalid records when the policy allows. `Change::stream` indexes the pipeline's streams.
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         run: i64,
-        bindings: &[StreamBinding],
         scope: &str,
         changes: &[Change],
         prev: &Position,
@@ -649,7 +686,13 @@ impl Engine<'_> {
         log: &Logger,
         stats: &mut RunStats,
     ) -> Result<()> {
-        let applied = self.apply_isolating(run, bindings, scope, changes, prev, next, log, stats)?;
+        let out = Arc::clone(&self.out);
+        let changes = if out.transforms.iter().all(Transform::is_identity) {
+            Cow::Borrowed(changes)
+        } else {
+            Cow::Owned(changes.iter().map(|c| out.transforms[c.stream].change(c)).collect())
+        };
+        let applied = self.apply_isolating(run, &out.bindings, scope, &changes, prev, next, log, stats)?;
         stats.upserted += applied.upserted;
         stats.deleted += applied.deleted;
         stats.batches += 1;
@@ -915,13 +958,13 @@ pipelines:
         let mut src = Src(ids.clone());
         let mut dst = TextOrderedDst::default();
         let mut state = MemoryState::default();
-        let report = Engine {
-            pipeline: &cfg.pipelines[0],
-            source: &mut src,
-            destination: &mut dst,
-            state: &mut state,
-            log: Logger::new(Format::Text, Level::Error),
-        }
+        let report = Engine::new(
+            &cfg.pipelines[0],
+            &mut src,
+            &mut dst,
+            &mut state,
+            Logger::new(Format::Text, Level::Error),
+        )
         .run(RunOptions::default())
         .unwrap();
         assert_eq!(report.status, RunStatus::Failed);

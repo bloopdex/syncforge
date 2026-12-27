@@ -11,6 +11,7 @@ pub mod model;
 pub mod reconcile;
 pub mod secret;
 pub mod state;
+pub mod transform;
 
 pub use error::{Error, ErrorKind, Result};
 
@@ -60,6 +61,7 @@ mod tests {
                 lookback: None,
                 delete_missing: false,
                 soft_delete_column: None,
+                transform: Default::default(),
             },
             schema: Schema {
                 columns: vec![Column {

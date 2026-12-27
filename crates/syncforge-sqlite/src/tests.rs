@@ -37,6 +37,7 @@ fn binding(table: &str, cols: Vec<Column>) -> StreamBinding {
             lookback: None,
             delete_missing: false,
             soft_delete_column: None,
+            transform: Default::default(),
         },
         schema: Schema {
             columns: cols,

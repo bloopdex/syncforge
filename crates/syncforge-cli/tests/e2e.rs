@@ -945,3 +945,76 @@ fn added_source_column_is_never_half_synchronized() {
         ok(&syncforge(&cfg, &["run"], None));
     }
 }
+
+/// Filter, mask and rename in every mode: the destination holds exactly the transformed matching rows, rows that
+/// stop matching leave it, reconcile applies the same transform, and a changed transform is never half-applied.
+#[test]
+fn transforms_filter_mask_and_rename_in_every_mode() {
+    for mode in ["full", "incremental", "cdc"] {
+        let Some(env) = Env::new() else { return };
+        seed(&env, 90);
+        env.pg.exec("dst", "DROP TABLE orders");
+        env.pg
+            .exec("dst", &ORDERS.replace("customer text NOT NULL", "client text NOT NULL"));
+        env.pg.exec("src", "CREATE PUBLICATION sf_pub FOR TABLE orders");
+        std::fs::write(env.dir.path().join("mask.key"), "synthetic test key\n").unwrap();
+        let cfg = |statuses: &str| {
+            let (head, stream) = match mode {
+                "full" => ("", "delete_missing: true"),
+                "incremental" => ("", "cursor: updated_at\n        soft_delete_column: deleted_at"),
+                _ => ("    cdc: { publication: sf_pub }\n", ""),
+            };
+            env.config(&format!(
+                "version: 1
+pipelines:
+  - name: orders
+    source: {{ kind: postgres, url: \"SRC_URL\", tls: disable }}
+    destination: {{ kind: postgres, url: \"DST_URL\", tls: disable }}
+    mode: {mode}
+{head}    batch_size: 20
+    mask_key_file: mask.key
+    streams:
+      - source: public.orders
+        {stream}
+        transform:
+          filter: [{{ column: status, in: [{statuses}] }}]
+          mask: {{ customer: hash, meta: redact }}
+          rename: {{ customer: client }}
+"
+            ))
+        };
+        let check = |cfg: &Path, statuses: &str| {
+            ok(&syncforge(cfg, &["--json", "reconcile"], None));
+            let want = env.pg.scalar_i64(
+                "src",
+                &format!("SELECT count(*) FROM orders WHERE status IN ({statuses}) AND deleted_at IS NULL"),
+            );
+            assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM orders"), want, "{mode}");
+            let bad = "SELECT count(*) FROM orders WHERE client !~ '^[0-9a-f]{64}$' OR meta IS NOT NULL";
+            assert_eq!(env.pg.scalar_i64("dst", bad), 0, "{mode}: values masked");
+        };
+        let c = cfg("paid");
+        ok(&syncforge(&c, &["run"], None));
+        check(&c, "'paid'");
+        // A row leaves the filter, another enters it, a matching row changes.
+        env.pg.exec(
+            "src",
+            "UPDATE orders SET status = 'void', updated_at = now() WHERE id = 3;
+             UPDATE orders SET status = 'paid', updated_at = now() WHERE id = 4;
+             UPDATE orders SET customer = 'renamed', updated_at = now() WHERE id = 6;",
+        );
+        ok(&syncforge(&c, &["run"], None));
+        check(&c, "'paid'");
+        // A new transform: full mode rewrites everything; the others refuse until --resync.
+        let c = cfg("paid, void");
+        if mode != "full" {
+            let o = syncforge(&c, &["run"], None);
+            assert_eq!(o.status.code(), Some(1), "{mode}: {}", stderr(&o));
+            assert!(stderr(&o).contains("transform changed"), "{}", stderr(&o));
+            ok(&syncforge(&c, &["run", "--resync"], None));
+        } else {
+            ok(&syncforge(&c, &["run"], None));
+        }
+        check(&c, "'paid', 'void'");
+    }
+}

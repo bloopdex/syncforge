@@ -5,7 +5,7 @@
 use crate::secret::SecretRef;
 use crate::{Error, Result};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,7 +37,55 @@ struct PipelineWire {
     retry: Option<RetryWire>,
     #[serde(default)]
     cdc: Option<CdcWire>,
+    #[serde(default)]
+    mask_key_env: Option<String>,
+    #[serde(default)]
+    mask_key_file: Option<PathBuf>,
     streams: Vec<StreamWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransformWire {
+    #[serde(default)]
+    filter: Vec<ConditionWire>,
+    #[serde(default)]
+    mask: BTreeMap<String, String>,
+    #[serde(default)]
+    rename: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionWire {
+    column: String,
+    #[serde(default)]
+    equals: Option<ScalarWire>,
+    #[serde(default, rename = "in")]
+    in_: Option<Vec<ScalarWire>>,
+    #[serde(default)]
+    not_in: Option<Vec<ScalarWire>>,
+    #[serde(default)]
+    is_null: Option<bool>,
+}
+
+/// A filter value; compared with the column value's text form, so numbers and booleans are written plainly.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ScalarWire {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl ScalarWire {
+    fn text(self) -> String {
+        match self {
+            ScalarWire::Bool(b) => b.to_string(),
+            ScalarWire::Int(i) => i.to_string(),
+            ScalarWire::Text(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +147,8 @@ struct StreamWire {
     delete_missing: Option<bool>,
     #[serde(default)]
     soft_delete_column: Option<String>,
+    #[serde(default)]
+    transform: Option<TransformWire>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +248,50 @@ pub struct StreamConfig {
     pub lookback: Option<Duration>,
     pub delete_missing: bool,
     pub soft_delete_column: Option<String>,
+    pub transform: TransformConfig,
+}
+
+/// Applied in this order to each source row: filter, mask, rename. Every name is a source column name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransformConfig {
+    /// Rows must pass every condition; an upserted row that does not is deleted from the destination.
+    pub filter: Vec<Condition>,
+    pub mask: Vec<(String, Mask)>,
+    /// Source column → destination column.
+    pub rename: Vec<(String, String)>,
+}
+
+impl TransformConfig {
+    pub fn is_empty(&self) -> bool {
+        self.filter.is_empty() && self.mask.is_empty() && self.rename.is_empty()
+    }
+    /// Stable description, recorded so that a run can tell the transform changed since rows were written.
+    pub fn fingerprint(&self) -> String {
+        format!("{:?}", (&self.filter, &self.mask, &self.rename))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    pub column: String,
+    pub test: Test,
+}
+
+/// Compares the value's text form (`NULL` matches only `IsNull(true)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Test {
+    In(Vec<String>),
+    NotIn(Vec<String>),
+    IsNull(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mask {
+    /// Keyed BLAKE3 of the value (64 hex characters): equal values stay equal, the value is not recoverable
+    /// without the key. `NULL` stays `NULL`.
+    Hash,
+    /// `NULL`.
+    Redact,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +305,8 @@ pub struct PipelineConfig {
     pub retry: RetryPolicy,
     /// Set exactly when `mode` is `cdc`.
     pub cdc: Option<CdcConfig>,
+    /// Key for `mask: hash` transforms.
+    pub mask_key: Option<SecretRef>,
     pub streams: Vec<StreamConfig>,
 }
 
@@ -439,7 +535,23 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 lookback: s.lookback_secs.map(Duration::from_secs),
                 delete_missing: s.delete_missing.unwrap_or(false),
                 soft_delete_column: s.soft_delete_column,
+                transform: transform(s.transform.unwrap_or_default(), &format!("{sat}.transform"), errors),
             });
+        }
+        let mask_key = match (p.mask_key_env, p.mask_key_file) {
+            (Some(_), Some(_)) => {
+                errors.push(format!("{at}: set mask_key_env or mask_key_file, not both"));
+                None
+            }
+            (Some(v), None) => Some(SecretRef::Env(v)),
+            (None, Some(f)) => Some(SecretRef::File(resolve(base, f))),
+            (None, None) => None,
+        };
+        let hashes = streams
+            .iter()
+            .any(|s| s.transform.mask.iter().any(|(_, m)| *m == Mask::Hash));
+        if hashes && mask_key.is_none() {
+            errors.push(format!("{at}: mask hash needs mask_key_env or mask_key_file"));
         }
         pipelines.push(PipelineConfig {
             name: p.name,
@@ -450,6 +562,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             on_invalid,
             retry,
             cdc,
+            mask_key,
             streams,
         });
     }
@@ -457,6 +570,59 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
         path: path.to_path_buf(),
         state: resolve(base, w.state.unwrap_or_else(|| PathBuf::from(".syncforge/state.db"))),
         pipelines,
+    }
+}
+
+fn transform(t: TransformWire, at: &str, errors: &mut Vec<String>) -> TransformConfig {
+    let mut filter = Vec::new();
+    for (i, c) in t.filter.into_iter().enumerate() {
+        let list = |v: Vec<ScalarWire>, field: &str, errors: &mut Vec<String>| {
+            if v.is_empty() {
+                errors.push(format!("{at}.filter[{i}].{field}: must list at least one value"));
+            }
+            v.into_iter().map(ScalarWire::text).collect()
+        };
+        let tests: Vec<Test> = [
+            c.equals.map(|v| Test::In(vec![v.text()])),
+            c.in_.map(|v| Test::In(list(v, "in", errors))),
+            c.not_in.map(|v| Test::NotIn(list(v, "not_in", errors))),
+            c.is_null.map(Test::IsNull),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match <[Test; 1]>::try_from(tests) {
+            Ok([test]) => filter.push(Condition { column: c.column, test }),
+            Err(_) => errors.push(format!(
+                "{at}.filter[{i}]: give exactly one of equals, in, not_in or is_null"
+            )),
+        }
+    }
+    let mut mask = Vec::new();
+    for (column, m) in t.mask {
+        match m.as_str() {
+            "hash" => mask.push((column, Mask::Hash)),
+            "redact" => mask.push((column, Mask::Redact)),
+            o => errors.push(format!(
+                "{at}.mask.{column}: unknown mask '{o}' (expected hash or redact)"
+            )),
+        }
+    }
+    let mut targets = HashSet::new();
+    for (from, to) in &t.rename {
+        if to.is_empty() || to.len() > 63 {
+            errors.push(format!("{at}.rename.{from}: the new name must be 1-63 characters"));
+        }
+        if !targets.insert(to) {
+            errors.push(format!(
+                "{at}.rename.{from}: '{to}' is already the new name of another column"
+            ));
+        }
+    }
+    TransformConfig {
+        filter,
+        mask,
+        rename: t.rename.into_iter().collect(),
     }
 }
 
@@ -633,5 +799,86 @@ pipelines:
         let e = parse_str(&s).unwrap_err().message;
         assert!(e.contains("needs a cursor"), "{e}");
         assert!(e.contains("delete_missing"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    const BASE: &str = r#"
+version: 1
+pipelines:
+  - name: p
+    source: { kind: postgres, url: "postgres://app@db/shop", tls: disable }
+    destination: { kind: sqlite, path: out.db }
+    mode: full
+"#;
+
+    fn parse_with(rest: &str) -> Result<Config> {
+        parse(&format!("{BASE}{rest}"), Path::new("t.yaml"), Path::new("/base"))
+    }
+
+    #[test]
+    fn transforms_parse_with_plain_scalars() {
+        let c = parse_with(
+            r#"    mask_key_env: MASK_KEY
+    streams:
+      - source: users
+        transform:
+          filter:
+            - { column: region, in: [eu, uk] }
+            - { column: tier, equals: 3 }
+            - { column: active, equals: true }
+            - { column: deleted_at, is_null: true }
+          mask: { email: hash, phone: redact }
+          rename: { email: email_hash }
+"#,
+        )
+        .unwrap();
+        let t = &c.pipelines[0].streams[0].transform;
+        assert_eq!(
+            t.filter.iter().map(|c| c.test.clone()).collect::<Vec<_>>(),
+            vec![
+                Test::In(vec!["eu".into(), "uk".into()]),
+                Test::In(vec!["3".into()]),
+                Test::In(vec!["true".into()]),
+                Test::IsNull(true)
+            ]
+        );
+        assert_eq!(
+            t.mask,
+            vec![("email".into(), Mask::Hash), ("phone".into(), Mask::Redact)]
+        );
+        assert_eq!(t.rename, vec![("email".into(), "email_hash".into())]);
+        assert_eq!(c.pipelines[0].mask_key, Some(SecretRef::Env("MASK_KEY".into())));
+    }
+
+    #[test]
+    fn bad_transforms_are_reported_together() {
+        let e = parse_with(
+            r#"    streams:
+      - source: users
+        transform:
+          filter:
+            - { column: a, equals: 1, in: [2] }
+            - { column: b }
+            - { column: c, in: [] }
+          mask: { email: hash, x: scramble }
+          rename: { a: z, b: z }
+"#,
+        )
+        .unwrap_err()
+        .message;
+        for want in [
+            "filter[0]: give exactly one",
+            "filter[1]: give exactly one",
+            "filter[2].in: must list at least one value",
+            "mask.x: unknown mask 'scramble'",
+            "rename.b: 'z' is already the new name",
+            "mask hash needs mask_key_env or mask_key_file",
+        ] {
+            assert!(e.contains(want), "missing {want:?} in {e}");
+        }
     }
 }

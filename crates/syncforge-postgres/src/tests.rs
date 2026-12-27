@@ -30,6 +30,7 @@ fn stream(src: &str) -> StreamConfig {
         lookback: None,
         delete_missing: false,
         soft_delete_column: None,
+        transform: Default::default(),
     }
 }
 

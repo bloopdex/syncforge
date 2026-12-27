@@ -38,6 +38,7 @@ Complete, validated examples are in [`examples/`](../examples).
 | `retry.max_attempts` | no | `5` | Attempts per operation for transient errors (1–100) |
 | `retry.initial_backoff_ms` | no | `200` | First backoff; doubles per attempt, with jitter |
 | `retry.max_backoff_ms` | no | `10000` | Backoff cap |
+| `mask_key_env` / `mask_key_file` | with `mask: hash` | — | The secret key for hash masks, from an environment variable or a file (one of the two). Changing it changes every hash |
 | `streams` | yes | — | One or more tables |
 
 ## Endpoint
@@ -69,7 +70,37 @@ and never printed.
 | `lookback_secs` | incremental only | `300` for temporal cursors, `0` for integer cursors | Window re-read at the start of each run to catch late-committing transactions. Must be `0` for integer cursors |
 | `soft_delete_column` | incremental only | — | Boolean or nullable column. A row whose value is `true` or not `NULL` is deleted from the destination |
 | `delete_missing` | full, cdc | `false` | After copying (in cdc mode: after the snapshot), delete destination rows whose key no longer exists in the source |
+| `transform` | no | none | Filter, mask and rename (below) |
 
+### Transforms
+
+```yaml
+    mask_key_file: /run/secrets/syncforge_mask_key   # pipeline level, needed by `hash`
+    streams:
+      - source: public.users
+        transform:
+          filter:                                       # every condition must hold
+            - { column: region, in: [eu, uk] }
+            - { column: deleted_at, is_null: true }
+          mask: { email: hash, phone: redact }
+          rename: { email: email_hash }                 # source column: destination column
+```
+
+Each source row is filtered, then masked, then renamed. All three name **source** columns, which must be
+synchronized (in `columns:`, if you list them).
+
+| Part | Behavior |
+|---|---|
+| `filter` | Conditions: `equals: v`, `in: [v, …]`, `not_in: [v, …]` or `is_null: true\|false`, one per condition. Values are compared with the column value's text form: `true`/`false` for booleans, otherwise as PostgreSQL prints it (`3`, `12.50`, `2026-01-31`, `eu`). `NULL` never matches `equals`, `in` or `not_in`. A row that does not match is **deleted** from the destination when it is next read, so a row that stops matching leaves it |
+| `mask: hash` | Keyed BLAKE3 of the value, as 64 hex characters (destination column: text). Equal values give equal hashes, so masked columns still join; without the key the value cannot be recovered or brute-forced from a dictionary. `NULL` stays `NULL` |
+| `mask: redact` | `NULL` (the destination column must be nullable) |
+| `rename` | The destination column name. The destination table must have the new names |
+
+Key columns cannot be masked: the destination would lose the row identity and order. `reconcile` applies the same
+transform to the source before comparing. In `incremental` and `cdc` modes, rows already written keep the
+transform of their time, so a run whose transform changed stops until `--resync`. `full` rewrites every row
+anyway and needs no resync. In `full` mode, each run sends a delete for every source row the filter rejects
+(a no-op when the row is absent), so a filter that rejects most of a large table costs time.
 ## Destination table requirements
 
 SyncForge never creates or alters your tables. Before the first batch it checks each destination table and
