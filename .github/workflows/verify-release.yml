@@ -73,7 +73,6 @@ jobs:
     env:
       SF_PG_PASSWORD: verify-only-throwaway
       SF_TOKEN: verify-only-throwaway-token
-      PG: ${{ job.services.postgres.id }}
     steps:
       - name: Download the binary, pull the image
         run: |
@@ -90,7 +89,7 @@ jobs:
           echo "IMG=$img" >> "$GITHUB_ENV"
       - name: Prepare two databases and a configuration
         run: |
-          pg() { docker exec -i "$PG" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
+          pg() { docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
           pg -c 'CREATE DATABASE src' -c 'CREATE DATABASE dst'
           for db in src dst; do
             pg -d "$db" -c 'CREATE TABLE items (id bigint PRIMARY KEY, name text NOT NULL, price numeric(12,2), seen timestamptz)'
@@ -123,7 +122,7 @@ jobs:
           "$BIN" --config w/verify.yaml reconcile
       - name: Change the source; the binary sees the difference, the image syncs it
         run: |
-          pg() { docker exec -i "$PG" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
+          pg() { docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
           pg -d src -c 'UPDATE items SET price = price + 1 WHERE id % 7 = 0' -c 'DELETE FROM items WHERE id % 11 = 0' \
             -c "INSERT INTO items SELECT g, 'new ' || g, 1, now() FROM generate_series(5001, 5100) g"
           rc=0; "$BIN" --config w/verify.yaml reconcile || rc=$?
@@ -134,7 +133,7 @@ jobs:
           d reconcile
       - name: Serve from the image
         run: |
-          pg() { docker exec -i "$PG" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
+          pg() { docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres "$@"; }
           docker run -d --name sf --network host -e SF_PG_PASSWORD -e SF_TOKEN -v "$PWD/w:/work" "$IMG" \
             --config /work/verify.yaml serve --token-env SF_TOKEN
           for i in $(seq 30); do curl -fsS localhost:7878/healthz && break; sleep 1; done
