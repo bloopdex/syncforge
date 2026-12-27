@@ -15,6 +15,9 @@ use serde_json::json;
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
+/// The checkpoint scope of a CDC pipeline's change log position (stream scopes are destination table names).
+pub const CDC_SCOPE: &str = "@cdc";
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
     /// Forget every checkpoint of the pipeline and synchronize from the beginning.
@@ -184,6 +187,20 @@ impl Engine<'_> {
         retry(&p.retry, &self.log, "prepare", &mut retries, |_| {
             self.destination.prepare(&p.name, &bindings)
         })?;
+        if p.mode == Mode::Cdc {
+            let log = self.log.with("stream", CDC_SCOPE);
+            let mut stats = RunStats {
+                retries,
+                ..Default::default()
+            };
+            let res = self.sync_cdc(run, &bindings, opts, &log, &mut stats, outcomes);
+            outcomes.push(StreamOutcome {
+                stream: CDC_SCOPE.to_string(),
+                stats,
+                error: res.as_ref().err().map(|e| e.to_string()),
+            });
+            return res;
+        }
         for b in &bindings {
             let log = self.log.with("stream", b.scope());
             let mut stats = RunStats {
@@ -191,7 +208,9 @@ impl Engine<'_> {
                 ..Default::default()
             };
             retries = 0;
-            let res = self.sync_stream(run, b, opts, &log, &mut stats);
+            let res = self
+                .check_columns(b, opts, &log)
+                .and_then(|_| self.sync_stream(run, &bindings, b, opts, &log, &mut stats));
             if let Err(e) = &res {
                 log.error(
                     "stream failed",
@@ -216,17 +235,59 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// Schema changes: incremental and cdc modes only copy rows that change, so a column that is new (or changed
+    /// type) since the last run would be missing from every row copied before. Such a stream is refused until
+    /// `--resync`. Full mode copies every row each run and needs no check.
+    fn check_columns(&mut self, b: &StreamBinding, opts: RunOptions, log: &Logger) -> Result<()> {
+        let p = self.pipeline;
+        let cur: Vec<String> = b
+            .schema
+            .columns
+            .iter()
+            .map(|c| format!("{}:{}", c.name, c.ty.name()))
+            .collect();
+        let prev = self.state.stream_columns(&p.name, b.scope())?;
+        if let Some(prev) = &prev
+            && p.mode != Mode::Full
+            && !opts.resync
+        {
+            let name = |c: &String| c.rsplit_once(':').map_or(c.clone(), |(n, _)| n.to_string());
+            let new: Vec<String> = cur.iter().filter(|c| !prev.contains(c)).map(name).collect();
+            if !new.is_empty() {
+                return Err(Error::schema(format!(
+                    "stream {}: column(s) {} are new or changed type since the last run, and rows synchronized \
+                     before do not carry them",
+                    b.scope(),
+                    new.join(", ")
+                ))
+                .with_hint(
+                    "run with --resync to copy every row again, or list the previous columns under `columns:`",
+                ));
+            }
+            let gone: Vec<String> = prev.iter().filter(|c| !cur.contains(c)).map(name).collect();
+            if !gone.is_empty() {
+                log.warn(
+                    "columns are no longer synchronized; the destination keeps their last values",
+                    &[("columns", gone.join(", ").into())],
+                );
+            }
+        }
+        if prev.as_ref() != Some(&cur) {
+            self.state.save_stream_columns(&p.name, b.scope(), &cur)?;
+        }
+        Ok(())
+    }
+
     /// Decides where a stream resumes. For a transactional destination its checkpoint is the truth; the state
     /// store is repaired from it. A destination that lost its checkpoint is never silently resynchronized.
     fn resolve_checkpoint(
         &mut self,
-        b: &StreamBinding,
+        scope: &str,
         opts: RunOptions,
         log: &Logger,
         stats: &mut RunStats,
     ) -> Result<Option<Position>> {
         let p = self.pipeline;
-        let scope = b.scope();
         if opts.resync {
             retry(&p.retry, log, "clear checkpoint", &mut stats.retries, |_| {
                 self.destination.clear_checkpoint(&p.name, scope)
@@ -266,21 +327,121 @@ impl Engine<'_> {
     fn sync_stream(
         &mut self,
         run: i64,
+        bindings: &[StreamBinding],
         b: &StreamBinding,
         opts: RunOptions,
         log: &Logger,
         stats: &mut RunStats,
     ) -> Result<()> {
-        let stored = self.resolve_checkpoint(b, opts, log, stats)?;
+        let stored = self.resolve_checkpoint(b.scope(), opts, log, stats)?;
         match self.pipeline.mode {
-            Mode::Incremental => self.sync_incremental(run, b, stored, log, stats),
-            Mode::Full => self.sync_full(run, b, stored, log, stats),
+            Mode::Incremental => self.sync_incremental(run, bindings, b, stored, log, stats),
+            Mode::Full => self.sync_full(run, bindings, b, stored, log, stats),
+            Mode::Cdc => Err(Error::internal("cdc pipelines are synchronized as a whole")),
+        }
+    }
+
+    /// CDC: start a change log (replication slot), snapshot every stream with full mode, then apply the log from
+    /// the slot's start. The snapshot may already contain some logged changes; re-applying them in commit order
+    /// converges because every logged change carries the whole row (upsert) or the key (delete). One checkpoint
+    /// scope (`@cdc`) commits with each batch of whole source transactions.
+    fn sync_cdc(
+        &mut self,
+        run: i64,
+        bindings: &[StreamBinding],
+        opts: RunOptions,
+        log: &Logger,
+        stats: &mut RunStats,
+        outcomes: &mut Vec<StreamOutcome>,
+    ) -> Result<()> {
+        let p = self.pipeline;
+        let cdc = p
+            .cdc
+            .as_ref()
+            .ok_or_else(|| Error::internal("mode cdc without a cdc block"))?;
+        for b in bindings {
+            self.check_columns(b, opts, log)?;
+        }
+        let mut pos = match self.resolve_checkpoint(CDC_SCOPE, opts, log, stats)? {
+            Some(s) => s,
+            None => {
+                // Nothing was applied from a change log: every stream is copied again from a fresh snapshot, so
+                // stale per-stream checkpoints (an older full-mode run) must not let the copy skip rows.
+                for b in bindings {
+                    retry(&p.retry, log, "clear checkpoint", &mut stats.retries, |_| {
+                        self.destination.clear_checkpoint(&p.name, b.scope())
+                    })?;
+                    self.state.clear_checkpoint(&p.name, b.scope())?;
+                }
+                let start = retry(&p.retry, log, "start change log", &mut stats.retries, |_| {
+                    self.source.cdc_start(cdc, bindings, true)
+                })?;
+                log.info("change log started; taking the snapshot", &[]);
+                let first = Position(json!({"phase": "snapshot", "log": start.0, "done": []}));
+                self.commit(run, bindings, CDC_SCOPE, &[], &Position::start(), &first, log, stats)?;
+                first
+            }
+        };
+        if pos.get("phase").and_then(|v| v.as_str()) == Some("snapshot") {
+            let mut done: Vec<String> = match pos.get("done") {
+                Some(serde_json::Value::Array(d)) => d.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+                _ => return Err(Error::state("malformed cdc checkpoint").with_hint("run with --resync to start over")),
+            };
+            for b in bindings {
+                if done.iter().any(|d| d == b.scope()) {
+                    continue;
+                }
+                let blog = self.log.with("stream", b.scope());
+                let mut bstats = RunStats::default();
+                let res = self
+                    .resolve_checkpoint(b.scope(), RunOptions::default(), &blog, &mut bstats)
+                    .and_then(|stored| self.sync_full(run, bindings, b, stored, &blog, &mut bstats));
+                outcomes.push(StreamOutcome {
+                    stream: b.scope().to_string(),
+                    stats: bstats,
+                    error: res.as_ref().err().map(|e| e.to_string()),
+                });
+                res.map_err(|e| e.context(format!("snapshot of {}", b.scope())))?;
+                done.push(b.scope().to_string());
+                let next = Position(json!({"phase": "snapshot", "log": pos.get("log"), "done": done}));
+                self.commit(run, bindings, CDC_SCOPE, &[], &pos, &next, log, stats)?;
+                pos = next;
+            }
+            let next = Position(json!({"phase": "stream", "log": pos.get("log")}));
+            self.commit(run, bindings, CDC_SCOPE, &[], &pos, &next, log, stats)?;
+            pos = next;
+            log.info("snapshot complete; applying the change log", &[]);
+        }
+        let Some(mut from) = pos
+            .get("log")
+            .filter(|_| pos.get("phase").and_then(|v| v.as_str()) == Some("stream"))
+            .cloned()
+            .map(Position)
+        else {
+            return Err(Error::state("malformed cdc checkpoint").with_hint("run with --resync to start over"));
+        };
+        loop {
+            let batch = retry(&p.retry, log, "read change log", &mut stats.retries, |_| {
+                self.source.cdc_read(cdc, bindings, &from, p.batch_size)
+            })?;
+            failpoint::hit("after_read")?;
+            if batch.next != from {
+                let next = Position(json!({"phase": "stream", "log": batch.next.0}));
+                stats.records_read += batch.changes.len() as u64;
+                self.commit(run, bindings, CDC_SCOPE, &batch.changes, &pos, &next, log, stats)?;
+                pos = next;
+            }
+            from = batch.next;
+            if batch.exhausted {
+                return Ok(());
+            }
         }
     }
 
     fn sync_incremental(
         &mut self,
         run: i64,
+        bindings: &[StreamBinding],
         b: &StreamBinding,
         stored: Option<Position>,
         log: &Logger,
@@ -296,7 +457,16 @@ impl Engine<'_> {
             failpoint::hit("after_read")?;
             if !batch.changes.is_empty() {
                 stats.records_read += batch.changes.len() as u64;
-                self.commit(run, b, &batch.changes, &committed, &batch.next, log, stats)?;
+                self.commit(
+                    run,
+                    bindings,
+                    b.scope(),
+                    &batch.changes,
+                    &committed,
+                    &batch.next,
+                    log,
+                    stats,
+                )?;
                 committed = batch.next.clone();
             }
             pos = batch.next;
@@ -312,6 +482,7 @@ impl Engine<'_> {
     fn sync_full(
         &mut self,
         run: i64,
+        bindings: &[StreamBinding],
         b: &StreamBinding,
         stored: Option<Position>,
         log: &Logger,
@@ -340,10 +511,10 @@ impl Engine<'_> {
         };
         if phase != "sweep" {
             let inner = committed.get("source").cloned().map(Position);
-            let mut pos = self.source.resume_position(b, p.mode, inner.as_ref())?;
+            let mut pos = self.source.resume_position(b, Mode::Full, inner.as_ref())?;
             loop {
                 let batch = retry(&p.retry, log, "read", &mut stats.retries, |_| {
-                    self.source.read(b, p.mode, &pos, p.batch_size)
+                    self.source.read(b, Mode::Full, &pos, p.batch_size)
                 })?;
                 failpoint::hit("after_read")?;
                 let next_phase = if batch.exhausted {
@@ -357,7 +528,7 @@ impl Engine<'_> {
                 };
                 let next = Position(next_phase);
                 stats.records_read += batch.changes.len() as u64;
-                self.commit(run, b, &batch.changes, &committed, &next, log, stats)?;
+                self.commit(run, bindings, b.scope(), &batch.changes, &committed, &next, log, stats)?;
                 committed = next;
                 pos = batch.next;
                 if batch.exhausted {
@@ -366,16 +537,18 @@ impl Engine<'_> {
             }
         }
         if committed.get("phase").and_then(|v| v.as_str()) == Some("sweep") {
-            self.sweep(run, b, &mut committed, epoch, log, stats)?;
+            self.sweep(run, bindings, b, &mut committed, epoch, log, stats)?;
         }
         Ok(())
     }
 
     /// Deletes destination rows whose keys no longer exist at the source, page by page in key order. Each page's
     /// deletes commit with the sweep position, so an interrupted sweep resumes after the last committed page.
+    #[allow(clippy::too_many_arguments)]
     fn sweep(
         &mut self,
         run: i64,
+        bindings: &[StreamBinding],
         b: &StreamBinding,
         committed: &mut Position,
         epoch: u64,
@@ -411,7 +584,7 @@ impl Engine<'_> {
             }
             let Some(hi) = dest_page.last().map(|r| r.key(&b.schema)) else {
                 let done = Position(json!({"phase": "complete", "epoch": epoch}));
-                self.commit(run, b, &[], committed, &done, log, stats)?;
+                self.commit(run, bindings, b.scope(), &[], committed, &done, log, stats)?;
                 *committed = done;
                 return Ok(());
             };
@@ -453,7 +626,7 @@ impl Engine<'_> {
             if !missing.is_empty() {
                 log.info("deleting rows missing at the source", &[("rows", missing.len().into())]);
             }
-            self.commit(run, b, &missing, committed, &next, log, stats)?;
+            self.commit(run, bindings, b.scope(), &missing, committed, &next, log, stats)?;
             *committed = next;
             if last_page {
                 return Ok(());
@@ -462,25 +635,27 @@ impl Engine<'_> {
         }
     }
 
-    /// Applies one batch and advances the checkpoint, isolating invalid records when the policy allows.
+    /// Applies one batch and advances the checkpoint of `scope`, isolating invalid records when the policy
+    /// allows. `Change::stream` indexes `bindings`.
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         run: i64,
-        b: &StreamBinding,
+        bindings: &[StreamBinding],
+        scope: &str,
         changes: &[Change],
         prev: &Position,
         next: &Position,
         log: &Logger,
         stats: &mut RunStats,
     ) -> Result<()> {
-        let applied = self.apply_isolating(run, b, changes, prev, next, log, stats)?;
+        let applied = self.apply_isolating(run, bindings, scope, changes, prev, next, log, stats)?;
         stats.upserted += applied.upserted;
         stats.deleted += applied.deleted;
         stats.batches += 1;
         failpoint::hit("after_apply")?;
         // The destination holds the truth for transactional destinations; a failure here is repaired next run.
-        self.state.save_checkpoint(&self.pipeline.name, b.scope(), next, run)?;
+        self.state.save_checkpoint(&self.pipeline.name, scope, next, run)?;
         failpoint::hit("after_state")?;
         log.debug("batch committed", &[("changes", changes.len().into())]);
         Ok(())
@@ -490,7 +665,8 @@ impl Engine<'_> {
     fn apply_isolating(
         &mut self,
         run: i64,
-        b: &StreamBinding,
+        bindings: &[StreamBinding],
+        scope: &str,
         changes: &[Change],
         prev: &Position,
         next: &Position,
@@ -503,23 +679,28 @@ impl Engine<'_> {
             // A transient failure during COMMIT leaves the outcome unknown. The destination's checkpoint says
             // whether the batch landed; re-applying would still be harmless (upserts), but not re-counted.
             if attempt > 1 && transactional && next != prev {
-                let current = self.destination.read_checkpoint(&p.name, b.scope())?;
+                let current = self.destination.read_checkpoint(&p.name, scope)?;
                 if current.as_ref() == Some(next) {
                     log.warn("batch had committed before the failure; not re-applied", &[]);
                     return Ok(ApplyStats::default());
                 }
             }
             failpoint::hit("before_apply")?;
-            self.destination.apply(&p.name, b.scope(), b, changes, next)
+            self.destination.apply(&p.name, scope, bindings, changes, next)
         });
         match result {
             Err(e) if e.kind == ErrorKind::InvalidRecord && p.on_invalid == OnInvalid::DeadLetter => {
                 if changes.len() <= 1 {
                     if let Some(c) = changes.first() {
+                        let b = &bindings[c.stream];
                         let key = c.record.key(&b.schema);
                         log.warn(
                             "record dead-lettered",
-                            &[("key", key.display_safe().into()), ("reason", e.message.clone().into())],
+                            &[
+                                ("stream", b.scope().into()),
+                                ("key", key.display_safe().into()),
+                                ("reason", e.message.clone().into()),
+                            ],
                         );
                         self.state.dead_letter(&DeadLetter {
                             run,
@@ -532,14 +713,14 @@ impl Engine<'_> {
                     }
                     // Advance past the rejected record.
                     return retry(&p.retry, log, "apply", &mut stats.retries, |_| {
-                        self.destination.apply(&p.name, b.scope(), b, &[], next)
+                        self.destination.apply(&p.name, scope, bindings, &[], next)
                     });
                 }
                 // Bisect: the left half lands without advancing the checkpoint (a replay is idempotent), the right
                 // half carries the batch's checkpoint.
                 let mid = changes.len() / 2;
-                let l = self.apply_isolating(run, b, &changes[..mid], prev, prev, log, stats)?;
-                let r = self.apply_isolating(run, b, &changes[mid..], prev, next, log, stats)?;
+                let l = self.apply_isolating(run, bindings, scope, &changes[..mid], prev, prev, log, stats)?;
+                let r = self.apply_isolating(run, bindings, scope, &changes[mid..], prev, next, log, stats)?;
                 Ok(ApplyStats {
                     upserted: l.upserted + r.upserted,
                     deleted: l.deleted + r.deleted,
@@ -683,7 +864,7 @@ mod tests {
         fn read_checkpoint(&mut self, _: &str, _: &str) -> Result<Option<Position>> {
             Ok(self.checkpoint.clone())
         }
-        fn apply(&mut self, _: &str, _: &str, _: &StreamBinding, ch: &[Change], cp: &Position) -> Result<ApplyStats> {
+        fn apply(&mut self, _: &str, _: &str, _: &[StreamBinding], ch: &[Change], cp: &Position) -> Result<ApplyStats> {
             for c in ch {
                 match c.op {
                     Op::Upsert => self.rows.insert(id(&c.record), c.record.clone()),

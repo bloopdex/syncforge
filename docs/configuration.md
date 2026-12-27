@@ -30,7 +30,9 @@ Complete, validated examples are in [`examples/`](../examples).
 | `name` | yes | — | Unique name: letters, digits, `-`, `_`. Used for locks, checkpoints and history |
 | `source` | yes | — | Endpoint to read from (see below). Kinds: `postgres` |
 | `destination` | yes | — | Endpoint to write to. Kinds: `postgres`, `sqlite` |
-| `mode` | yes | — | `full` or `incremental` (see [guarantees](guarantees.md)) |
+| `mode` | yes | — | `full`, `incremental` or `cdc` (see [guarantees](guarantees.md)) |
+| `cdc.publication` | cdc only | — | A publication on the source that includes every stream's table (see [connectors](connectors.md#change-data-capture-mode-cdc)) |
+| `cdc.slot` | no | `syncforge_<name>` | The replication slot SyncForge creates and owns. Lowercase letters, digits, `_`; one per pipeline |
 | `batch_size` | no | `1000` | Rows per batch (1–100000). Each batch is one destination transaction |
 | `on_invalid` | no | `fail` | `fail`: stop the stream at the first record the destination rejects. `dead_letter`: record its key and reason, skip it, continue |
 | `retry.max_attempts` | no | `5` | Attempts per operation for transient errors (1–100) |
@@ -66,7 +68,7 @@ and never printed.
 | `cursor` | incremental only | — | Column that increases on every insert and update: an integer, `date`, `timestamp` or `timestamptz` |
 | `lookback_secs` | incremental only | `300` for temporal cursors, `0` for integer cursors | Window re-read at the start of each run to catch late-committing transactions. Must be `0` for integer cursors |
 | `soft_delete_column` | incremental only | — | Boolean or nullable column. A row whose value is `true` or not `NULL` is deleted from the destination |
-| `delete_missing` | full only | `false` | After copying, delete destination rows whose key no longer exists in the source |
+| `delete_missing` | full, cdc | `false` | After copying (in cdc mode: after the snapshot), delete destination rows whose key no longer exists in the source |
 
 ## Destination table requirements
 

@@ -215,6 +215,53 @@ fn unique_keys(c: &Connection, table: &str, ctx: &str) -> Result<Vec<Vec<String>
     Ok(keys)
 }
 
+/// The upsert and delete statements of one stream (positional parameters: every column, or the key columns).
+fn statements(t: &Table, b: &StreamBinding) -> (String, String) {
+    let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
+    let keys: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
+    let non_key: Vec<&String> = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !b.schema.key.contains(i))
+        .map(|(_, c)| c)
+        .collect();
+    let conflict = if non_key.is_empty() {
+        "DO NOTHING".to_string()
+    } else {
+        let set: Vec<String> = non_key.iter().map(|c| format!("{c} = excluded.{c}")).collect();
+        // BINARY: a NOCASE or RTRIM column would call a real change "equal" and skip it.
+        let cur: Vec<String> = non_key
+            .iter()
+            .map(|c| format!("{}.{c} COLLATE BINARY", t.quoted))
+            .collect();
+        let new: Vec<String> = non_key.iter().map(|c| format!("excluded.{c}")).collect();
+        format!(
+            "DO UPDATE SET {} WHERE ({}) IS NOT ({})",
+            set.join(", "),
+            cur.join(", "),
+            new.join(", ")
+        )
+    };
+    let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let upsert = format!(
+        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {conflict}",
+        t.quoted,
+        cols.join(", "),
+        marks.join(", "),
+        keys.join(", ")
+    );
+    let delete = format!(
+        "DELETE FROM {} WHERE {}",
+        t.quoted,
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} = ?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    );
+    (upsert, delete)
+}
+
 impl Destination for SqliteDestination {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -366,82 +413,42 @@ impl Destination for SqliteDestination {
         &mut self,
         pipeline: &str,
         scope: &str,
-        b: &StreamBinding,
+        bindings: &[StreamBinding],
         changes: &[Change],
         checkpoint: &Position,
     ) -> Result<ApplyStats> {
         let ctx = self.ctx();
-        let t = self
-            .tables
-            .get(scope)
-            .cloned()
-            .ok_or_else(|| Error::internal(format!("stream {scope} used before prepare")))?;
-        let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
-        let keys: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
-        let non_key: Vec<&String> = cols
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !b.schema.key.contains(i))
-            .map(|(_, c)| c)
-            .collect();
-        let conflict = if non_key.is_empty() {
-            "DO NOTHING".to_string()
-        } else {
-            let set: Vec<String> = non_key.iter().map(|c| format!("{c} = excluded.{c}")).collect();
-            // BINARY: a NOCASE or RTRIM column would call a real change "equal" and skip it.
-            let cur: Vec<String> = non_key
-                .iter()
-                .map(|c| format!("{}.{c} COLLATE BINARY", t.quoted))
-                .collect();
-            let new: Vec<String> = non_key.iter().map(|c| format!("excluded.{c}")).collect();
-            format!(
-                "DO UPDATE SET {} WHERE ({}) IS NOT ({})",
-                set.join(", "),
-                cur.join(", "),
-                new.join(", ")
-            )
-        };
-        let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-        let upsert = format!(
-            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {conflict}",
-            t.quoted,
-            cols.join(", "),
-            marks.join(", "),
-            keys.join(", ")
-        );
-        let delete = format!(
-            "DELETE FROM {} WHERE {}",
-            t.quoted,
-            keys.iter()
-                .enumerate()
-                .map(|(i, k)| format!("{k} = ?{}", i + 1))
-                .collect::<Vec<_>>()
-                .join(" AND ")
-        );
+        let mut stmts = Vec::new();
+        for (s, op, seg) in segments(changes, bindings) {
+            let b = &bindings[s];
+            let t = self
+                .tables
+                .get(b.scope())
+                .ok_or_else(|| Error::internal(format!("stream {} used before prepare", b.scope())))?;
+            let (upsert, delete) = statements(t, b);
+            stmts.push((b, op, if op == Op::Upsert { upsert } else { delete }, seg));
+        }
         let c = self.conn()?;
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| sq_error(e, &ctx))?;
         let mut stats = ApplyStats::default();
-        {
-            let mut up = tx.prepare_cached(&upsert).map_err(|e| sq_error(e, &ctx))?;
-            let mut del = tx.prepare_cached(&delete).map_err(|e| sq_error(e, &ctx))?;
-            for (op, seg) in segments(changes, &b.schema) {
-                for ch in seg {
-                    match op {
-                        Op::Upsert => {
-                            let vals = ch.record.values.iter().map(to_sql).collect::<Result<Vec<_>>>()?;
-                            stats.upserted += up.execute(params_from_iter(vals)).map_err(|e| sq_error(e, &ctx))? as u64;
-                        }
-                        Op::Delete => {
-                            let vals = b
-                                .schema
-                                .key
-                                .iter()
-                                .map(|&i| to_sql(&ch.record.values[i]))
-                                .collect::<Result<Vec<_>>>()?;
-                            stats.deleted += del.execute(params_from_iter(vals)).map_err(|e| sq_error(e, &ctx))? as u64;
-                        }
+        for (b, op, sql, seg) in stmts {
+            let mut st = tx.prepare_cached(&sql).map_err(|e| sq_error(e, &ctx))?;
+            for ch in seg {
+                match op {
+                    Op::Upsert => {
+                        let vals = ch.record.values.iter().map(to_sql).collect::<Result<Vec<_>>>()?;
+                        stats.upserted += st.execute(params_from_iter(vals)).map_err(|e| sq_error(e, &ctx))? as u64;
+                    }
+                    Op::Delete => {
+                        let vals = b
+                            .schema
+                            .key
+                            .iter()
+                            .map(|&i| to_sql(&ch.record.values[i]))
+                            .collect::<Result<Vec<_>>>()?;
+                        stats.deleted += st.execute(params_from_iter(vals)).map_err(|e| sq_error(e, &ctx))? as u64;
                     }
                 }
             }

@@ -49,6 +49,7 @@ fn pipeline(name: &str, src: Endpoint, dst: Endpoint, mode: Mode, batch: usize, 
         batch_size: batch,
         on_invalid: OnInvalid::Fail,
         retry: RetryPolicy::default(),
+        cdc: None,
         streams: vec![s],
     }
 }

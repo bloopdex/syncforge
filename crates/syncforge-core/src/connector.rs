@@ -1,9 +1,9 @@
 //! The connector contract (docs/connectors.md). Core depends only on these traits; connector crates implement
 //! them. Every method's guarantees are part of the contract and exercised by the contract test suite.
 
-use crate::Result;
-use crate::config::{Mode, StreamConfig};
+use crate::config::{CdcConfig, Mode, StreamConfig};
 use crate::model::{Change, Key, Record, Schema};
+use crate::{Error, Result};
 
 /// A connector-defined, totally ordered source position, serialized as JSON. Only the connector that produced a
 /// position interprets it; the engine stores and passes it back unchanged.
@@ -78,6 +78,31 @@ pub trait Source: Send {
     /// Rows with key greater than `after`, ordered by key ascending (canonical order: text bytewise), at most
     /// `limit`. Used by reconciliation and by full-mode delete detection.
     fn scan(&mut self, binding: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>>;
+
+    /// CDC: makes the change log ready and returns the position from which it holds every committed change. With
+    /// `restart`, an existing log position holder (a replication slot) is discarded first. The engine takes its
+    /// snapshot only after this returns, so the snapshot plus the log from here cover every change.
+    fn cdc_start(&mut self, _cdc: &CdcConfig, _bindings: &[StreamBinding], _restart: bool) -> Result<Position> {
+        Err(Error::config("this source does not support mode cdc"))
+    }
+
+    /// CDC: the changes of the source transactions committed after `from`, whole transactions in commit order,
+    /// with `Change::stream` indexing `bindings`. `from` is durably applied, so the source may release everything
+    /// up to it first. Returns at least `limit` changes unless exhausted (more, to keep a transaction whole).
+    fn cdc_read(
+        &mut self,
+        _cdc: &CdcConfig,
+        _bindings: &[StreamBinding],
+        _from: &Position,
+        _limit: usize,
+    ) -> Result<ReadBatch> {
+        Err(Error::config("this source does not support mode cdc"))
+    }
+
+    /// CDC: removes the log position holder, releasing what the source retains for it. False if there was none.
+    fn cdc_drop(&mut self, _cdc: &CdcConfig) -> Result<bool> {
+        Err(Error::config("this source does not support mode cdc"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -111,12 +136,13 @@ pub trait Destination: Send {
     fn read_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<Option<Position>>;
 
     /// Applies `changes` (upserts by key, deletes by key) in order and records `checkpoint` for `scope`. A
-    /// transactional destination does both atomically or not at all.
+    /// transactional destination does both atomically or not at all. `Change::stream` indexes `bindings`; a
+    /// batch may mix streams (CDC applies whole source transactions).
     fn apply(
         &mut self,
         pipeline: &str,
         scope: &str,
-        binding: &StreamBinding,
+        bindings: &[StreamBinding],
         changes: &[Change],
         checkpoint: &Position,
     ) -> Result<ApplyStats>;

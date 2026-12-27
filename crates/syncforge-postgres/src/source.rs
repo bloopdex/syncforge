@@ -6,20 +6,20 @@ use crate::conn::{Conn, TextRow};
 use crate::{collated, orderable_key, pg_error, quote_ident, quote_literal, value_from_text};
 use serde_json::{Map, json};
 use std::collections::HashMap;
-use syncforge_core::config::{Endpoint, Mode, StreamConfig};
+use syncforge_core::config::{CdcConfig, Endpoint, Mode, StreamConfig};
 use syncforge_core::connector::{Position, ReadBatch, Source, StreamBinding};
 use syncforge_core::engine::{key_from_position, malformed_checkpoint};
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Schema, value_from_json, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result};
 
 pub struct PgSource {
-    conn: Conn,
+    pub(crate) conn: Conn,
     tables: HashMap<String, SourceTable>,
 }
 
 #[derive(Debug, Clone)]
-struct SourceTable {
-    info: TableInfo,
+pub(crate) struct SourceTable {
+    pub(crate) info: TableInfo,
     cursor: Option<Column>,
     /// SQL predicate over alias `t` that is true for soft-deleted rows.
     soft_delete: Option<String>,
@@ -34,7 +34,7 @@ impl PgSource {
         }
     }
 
-    fn table(&self, b: &StreamBinding) -> Result<SourceTable> {
+    pub(crate) fn table(&self, b: &StreamBinding) -> Result<SourceTable> {
         self.tables
             .get(b.scope())
             .cloned()
@@ -167,6 +167,26 @@ impl Source for PgSource {
             ))
             .with_hint("add a unique constraint on the key columns at the source"));
         }
+        if mode == Mode::Cdc {
+            // Deletes and key changes carry only the replica identity: it must determine the stream's key.
+            let same = |a: &[String]| a.len() == key_names.len() && a.iter().all(|c| key_names.contains(c));
+            let ok = match info.replica_identity {
+                'f' => true,
+                'd' | 'i' => same(&info.identity_key),
+                _ => false,
+            };
+            if !ok {
+                return Err(Error::schema(format!(
+                    "{at}: the replica identity of {} does not carry the key ({}), so deletes could not be applied",
+                    info.qualified,
+                    key_names.join(", ")
+                ))
+                .with_hint(format!(
+                    "use the primary key as the stream key, or ALTER TABLE {} REPLICA IDENTITY FULL",
+                    info.qualified
+                )));
+            }
+        }
         let mut cursor = None;
         let mut rewind_secs = 0;
         if mode == Mode::Incremental {
@@ -254,7 +274,7 @@ impl Source for PgSource {
         let t = self.table(b)?;
         let ncols = b.schema.columns.len();
         let rows = match mode {
-            Mode::Full => {
+            Mode::Full | Mode::Cdc => {
                 let after = key_from_position(b, from.get("after"))?;
                 self.key_page("copy", b, after.as_ref(), limit, true)?
             }
@@ -323,7 +343,7 @@ impl Source for PgSource {
         }
         let next = match (changes.last(), mode) {
             (None, _) => from.clone(),
-            (Some(last), Mode::Full) => Position(json!({"after": last.record.key(&b.schema).to_json()})),
+            (Some(last), Mode::Full | Mode::Cdc) => Position(json!({"after": last.record.key(&b.schema).to_json()})),
             (Some(last), Mode::Incremental) => {
                 let cur = t.cursor.as_ref().unwrap();
                 let text = rows.last().unwrap()[ncols].clone();
@@ -334,7 +354,7 @@ impl Source for PgSource {
             }
         };
         self.conn.stopped_at(match mode {
-            Mode::Full => next.get("after").cloned().unwrap_or_default().to_string(),
+            Mode::Full | Mode::Cdc => next.get("after").cloned().unwrap_or_default().to_string(),
             Mode::Incremental => next.to_json_string(),
         });
         Ok(ReadBatch {
@@ -342,6 +362,24 @@ impl Source for PgSource {
             next,
             exhausted,
         })
+    }
+
+    fn cdc_start(&mut self, cdc: &CdcConfig, bindings: &[StreamBinding], restart: bool) -> Result<Position> {
+        self.start_cdc(cdc, bindings, restart)
+    }
+
+    fn cdc_read(
+        &mut self,
+        cdc: &CdcConfig,
+        bindings: &[StreamBinding],
+        from: &Position,
+        limit: usize,
+    ) -> Result<ReadBatch> {
+        self.read_cdc(cdc, bindings, from, limit)
+    }
+
+    fn cdc_drop(&mut self, cdc: &CdcConfig) -> Result<bool> {
+        self.drop_cdc(cdc)
     }
 
     fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {

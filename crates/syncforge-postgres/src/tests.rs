@@ -76,7 +76,8 @@ fn text_keys_page_in_bytewise_order_and_round_trip_every_type() {
         for c in &batch.changes {
             keys.push(c.record.values[0].to_text().unwrap());
         }
-        dst.apply("p", b.scope(), &b, &batch.changes, &batch.next).unwrap();
+        dst.apply("p", b.scope(), std::slice::from_ref(&b), &batch.changes, &batch.next)
+            .unwrap();
         pos = batch.next;
         if batch.exhausted {
             break;
@@ -111,8 +112,12 @@ fn replaying_a_batch_changes_nothing() {
     let mut dst = PgDestination::new(ep(&pg, "dst"));
     dst.prepare("p", std::slice::from_ref(&b)).unwrap();
     let batch = src.read(&b, Mode::Full, &Position::start(), 100).unwrap();
-    let first = dst.apply("p", "t", &b, &batch.changes, &batch.next).unwrap();
-    let again = dst.apply("p", "t", &b, &batch.changes, &batch.next).unwrap();
+    let first = dst
+        .apply("p", "t", std::slice::from_ref(&b), &batch.changes, &batch.next)
+        .unwrap();
+    let again = dst
+        .apply("p", "t", std::slice::from_ref(&b), &batch.changes, &batch.next)
+        .unwrap();
     assert_eq!(first.upserted, 50);
     assert_eq!(again.upserted, 0, "identical rows are not rewritten");
 }
@@ -229,7 +234,9 @@ fn invalid_values_are_record_errors_and_roll_back_the_batch() {
     let mut d = PgDestination::new(ep(&pg, "postgres"));
     d.prepare("p", std::slice::from_ref(&b)).unwrap();
     let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
-    let e = d.apply("p", "d", &b, &batch.changes, &batch.next).unwrap_err();
+    let e = d
+        .apply("p", "d", std::slice::from_ref(&b), &batch.changes, &batch.next)
+        .unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidRecord, "{e}");
     assert!(
         !e.message.contains("far too long"),
@@ -256,7 +263,9 @@ fn invalid_values_are_record_errors_and_roll_back_the_batch() {
     let b = bind(&mut src, sc, Mode::Full);
     d.prepare("p", std::slice::from_ref(&b)).unwrap();
     let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
-    let e = d.apply("p", "d2", &b, &batch.changes, &batch.next).unwrap_err();
+    let e = d
+        .apply("p", "d2", std::slice::from_ref(&b), &batch.changes, &batch.next)
+        .unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidRecord, "{e}");
     assert!(
         !e.message.contains("top-secret-value") && e.message.contains("\"…\""),
@@ -320,7 +329,8 @@ fn enum_and_char_keys_page_and_scan() {
         loop {
             let batch = src.read(&b, Mode::Full, &pos, 1).unwrap();
             n += batch.changes.len();
-            dst.apply("p", b.scope(), &b, &batch.changes, &batch.next).unwrap();
+            dst.apply("p", b.scope(), std::slice::from_ref(&b), &batch.changes, &batch.next)
+                .unwrap();
             pos = batch.next;
             if batch.exhausted {
                 break;
@@ -390,7 +400,8 @@ fn changes_visible_only_in_text_form_are_applied() {
     dst.prepare("p", std::slice::from_ref(&b)).unwrap();
     let mut copy = |dst: &mut PgDestination| {
         let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
-        dst.apply("p", b.scope(), &b, &batch.changes, &batch.next).unwrap()
+        dst.apply("p", b.scope(), std::slice::from_ref(&b), &batch.changes, &batch.next)
+            .unwrap()
     };
     copy(&mut dst);
     pg.exec(
@@ -441,4 +452,141 @@ fn destination_columns_that_would_alter_values_are_refused() {
     let mut dst = PgDestination::new(ep(&pg, "dst"));
     dst.lock("p").unwrap();
     dst.prepare("p", std::slice::from_ref(&b)).unwrap();
+}
+
+fn cdc_cfg() -> syncforge_core::config::CdcConfig {
+    syncforge_core::config::CdcConfig {
+        publication: "pub".into(),
+        slot: "sf_test".into(),
+    }
+}
+
+fn cdc_bindings(src: &mut PgSource, tables: &[&str]) -> Vec<StreamBinding> {
+    tables
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let sc = stream(t);
+            StreamBinding {
+                index,
+                schema: src.discover(&sc, Mode::Cdc).unwrap(),
+                config: sc,
+            }
+        })
+        .collect()
+}
+
+/// Reads the log to the end in small batches, applying each batch with its checkpoint.
+fn drain(src: &mut PgSource, dst: &mut PgDestination, bindings: &[StreamBinding], mut pos: Position) -> Position {
+    loop {
+        let batch = src.cdc_read(&cdc_cfg(), bindings, &pos, 3).unwrap();
+        dst.apply("p", "@cdc", bindings, &batch.changes, &batch.next).unwrap();
+        pos = batch.next;
+        if batch.exhausted {
+            return pos;
+        }
+    }
+}
+
+const CDC_DDL: &str = "CREATE TABLE t (id int PRIMARY KEY, v text, big text, n numeric);
+                       CREATE TABLE k (a text, b int, note text, PRIMARY KEY (a, b));";
+
+#[test]
+fn cdc_applies_logged_changes_in_commit_order() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("src");
+    pg.create_database("dst");
+    pg.exec("src", CDC_DDL);
+    pg.exec("dst", CDC_DDL);
+    pg.exec("src", "CREATE PUBLICATION pub FOR TABLE t, k");
+    let mut src = PgSource::new(ep(&pg, "src"));
+    let bindings = cdc_bindings(&mut src, &["t", "k"]);
+    let mut dst = PgDestination::new(ep(&pg, "dst"));
+    dst.lock("p").unwrap();
+    dst.prepare("p", &bindings).unwrap();
+    let start = src.cdc_start(&cdc_cfg(), &bindings, true).unwrap();
+    pg.exec(
+        "src",
+        "INSERT INTO t VALUES (1, 'a', (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 5000) i), 1.50),
+                              (2, 'b', NULL, 2), (3, 'c', 'small', 3);
+         UPDATE t SET v = 'a2' WHERE id = 1;                       -- big is unchanged and TOASTed
+         UPDATE t SET id = 10 WHERE id = 2;                        -- key change
+         DELETE FROM t WHERE id = 3;
+         BEGIN; INSERT INTO k VALUES ('x', 1, 'n'); UPDATE k SET b = 2 WHERE a = 'x';
+                UPDATE t SET n = 9.000 WHERE id = 1; COMMIT;
+         BEGIN; INSERT INTO t VALUES (4, 'd', NULL, NULL); DELETE FROM t WHERE id = 4; COMMIT;
+         INSERT INTO k VALUES ('é', 1, NULL), ('E', 1, NULL); DELETE FROM k WHERE a = 'E';",
+    );
+    let end = drain(&mut src, &mut dst, &bindings, start.clone());
+    for t in ["t", "k"] {
+        let q = format!("SELECT * FROM {t}");
+        assert_eq!(pg.table_digest("src", &q), pg.table_digest("dst", &q), "{t}");
+    }
+    assert_eq!(
+        pg.scalar_i64("dst", "SELECT count(*) FROM t WHERE length(big) = 160000"),
+        1
+    );
+    assert_eq!(dst.read_checkpoint("p", "@cdc").unwrap(), Some(end.clone()));
+
+    // A crash after the destination commit but before the slot moved: a new reader from the checkpoint releases
+    // the slot and sees nothing new.
+    let mut again = PgSource::new(ep(&pg, "src"));
+    let again_b = cdc_bindings(&mut again, &["t", "k"]);
+    let b = again.cdc_read(&cdc_cfg(), &again_b, &end, 100).unwrap();
+    assert!(b.changes.is_empty() && b.exhausted && b.next == end);
+
+    // The slot never moves past the checkpoint, so an older position means changes were taken elsewhere.
+    let e = again.cdc_read(&cdc_cfg(), &again_b, &start, 100).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::State, "{e}");
+
+    // A truncate cannot be expressed as row changes.
+    pg.exec("src", "TRUNCATE k");
+    let e = again.cdc_read(&cdc_cfg(), &again_b, &end, 100).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema);
+    assert!(e.message.contains("truncated"), "{e}");
+    assert!(again.cdc_drop(&cdc_cfg()).unwrap());
+    assert!(!again.cdc_drop(&cdc_cfg()).unwrap());
+}
+
+#[test]
+fn cdc_refuses_what_the_log_cannot_carry() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("src");
+    pg.exec(
+        "src",
+        "CREATE TABLE t (id int PRIMARY KEY, u int NOT NULL UNIQUE, v text);
+         CREATE TABLE f (id int NOT NULL UNIQUE, v text);
+         CREATE PUBLICATION pub FOR TABLE t;
+         CREATE PUBLICATION ins_only FOR TABLE t WITH (publish = 'insert');",
+    );
+    let mut src = PgSource::new(ep(&pg, "src"));
+    // Key other than the replica identity: deletes would carry the wrong columns.
+    let mut sc = stream("t");
+    sc.key = Some(vec!["u".into()]);
+    let e = src.discover(&sc, Mode::Cdc).unwrap_err();
+    assert!(e.message.contains("replica identity"), "{e}");
+    pg.exec("src", "ALTER TABLE t REPLICA IDENTITY FULL");
+    src.discover(&sc, Mode::Cdc).unwrap();
+    // No primary key, default identity: nothing identifies deleted rows.
+    let mut sf = stream("f");
+    sf.key = Some(vec!["id".into()]);
+    assert!(src.discover(&sf, Mode::Cdc).is_err());
+
+    let bindings = cdc_bindings(&mut src, &["t"]);
+    let mut cfg = cdc_cfg();
+    cfg.publication = "missing".into();
+    let e = src.cdc_start(&cfg, &bindings, true).unwrap_err();
+    assert!(e.message.contains("does not exist") && e.hint.as_deref().unwrap_or("").contains("CREATE PUBLICATION"));
+    cfg.publication = "ins_only".into();
+    let e = src.cdc_start(&cfg, &bindings, true).unwrap_err();
+    assert!(e.message.contains("does not publish"), "{e}");
+    pg.exec("src", "CREATE PUBLICATION other FOR TABLE f");
+    cfg.publication = "other".into();
+    let e = src.cdc_start(&cfg, &bindings, true).unwrap_err();
+    assert!(e.message.contains("does not include"), "{e}");
+    // A row filter would let the snapshot copy rows the log never reports.
+    pg.exec("src", "CREATE PUBLICATION filtered FOR TABLE t WHERE (id > 10)");
+    cfg.publication = "filtered".into();
+    let e = src.cdc_start(&cfg, &bindings, true).unwrap_err();
+    assert!(e.message.contains("filters rows"), "{e}");
 }

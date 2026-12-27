@@ -82,6 +82,19 @@ Full mode wraps this in phases: **copy** (keyset scan of the whole source, upser
 that starts on a `complete` checkpoint begins a new epoch from the start; a run that starts mid-phase resumes
 exactly there. Unchanged rows are not rewritten (`IS DISTINCT FROM` guard).
 
+CDC mode runs per pipeline, not per stream, under one checkpoint scope `@cdc` ([ADR-008](adr/008-cdc-with-peek-and-advance.md)):
+
+```
+no @cdc checkpoint: clear stream checkpoints; source.cdc_start → slot created, start LSN
+snapshot phase:     each stream not yet in `done` → full-mode copy (+ sweep); @cdc records it as done
+stream phase loop:
+    batch ← source.cdc_read(from, limit)     advance slot to `from` (committed), peek whole transactions after it
+    destination.apply(bindings, batch.changes, @cdc ← batch.next)   all streams, ONE transaction
+```
+
+`Destination::apply` takes every stream binding of the pipeline; `Change::stream` indexes them, so one batch can
+mix streams. Full and incremental batches carry one stream.
+
 Retries: `Connection` and `Timeout` errors are retried with capped exponential backoff and jitter
 (`retry.max_attempts`, default 5). Before retrying an apply whose commit outcome is unknown (the connection broke
 during `COMMIT`), the engine re-reads the destination checkpoint: if the batch committed, it moves on instead of
@@ -91,7 +104,7 @@ re-applying.
 
 | Id | Invariant | Enforced by (v1) |
 |---|---|---|
-| I1 | Nothing is acknowledged to the source before the destination committed it | v1 sources are read-only (nothing to acknowledge); CDC slot advance after commit *(planned, v2)* |
+| I1 | Nothing is acknowledged to the source before the destination committed it | `full`/`incremental` read only (nothing to acknowledge); `cdc` advances the replication slot only to a position the destination checkpoint holds ([ADR-008](adr/008-cdc-with-peek-and-advance.md)) |
 | I2 | A checkpoint never advances past a change that has not been durably applied | Checkpoint written in the destination transaction; state store written only after the commit |
 | I3 | A replayed batch has no additional effect | Upsert/delete by key; identical rows not rewritten; crash tests at every protocol step |
 | I4 | Invalid records are never dropped silently | `on_invalid: fail` (default) stops; `dead_letter` records key + reason; both counted in the run |
@@ -119,12 +132,12 @@ Runs left in `running` by a crash are closed as `failed` ("abandoned") when the 
 |---|---|---|---|
 | `full` | Keyset scan through one server-side cursor per run | Yes, with `delete_missing: true` | Each batch applied exactly once; after a completed run the destination equals the source snapshot |
 | `incremental` | `(cursor, key) > checkpoint`, minus a `lookback` window | Only through `soft_delete_column` | Each batch applied exactly once; rows that commit later than `lookback` behind newer rows can be missed — `reconcile` detects it |
-| `cdc` *(planned, v2)* | pgoutput via replication slot | Yes | Transactional apply in commit order; slot advanced after commit |
+| `cdc` | Snapshot of every stream (full mode), then pgoutput changes peeked from a logical replication slot | Yes | Whole source transactions applied atomically in commit order, under one pipeline-level checkpoint (`@cdc`); slot advanced only after the commit |
 
 ## 6. State store (`syncforge-state`)
 
 One SQLite file (WAL, `synchronous=FULL`, mode 0600 on Unix), schema-versioned with forward-only migrations and
-an integrity check on open. Tables: `meta`, `runs`, `checkpoints`, `dead_letters`, `reconciliations`. The state
+an integrity check on open. Tables: `meta`, `runs`, `checkpoints`, `dead_letters`, `reconciliations`, `stream_columns` (each stream's last-synchronized columns and types, for schema-change detection). The state
 store is a *mirror and a history*: with a PostgreSQL or SQLite destination, losing it loses history, not
 correctness.
 

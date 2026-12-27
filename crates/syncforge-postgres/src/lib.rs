@@ -6,8 +6,10 @@
 //! SQL is ever built from values, and every conversion happens in the server's own input functions.
 
 mod catalog;
+mod cdc;
 mod conn;
 mod destination;
+mod pgoutput;
 mod source;
 mod tls;
 

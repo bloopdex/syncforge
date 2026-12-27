@@ -60,6 +60,61 @@ connector therefore agrees on order whatever the database collation. JSON and "o
 - **Large text-keyed tables:** an index `ON t (key COLLATE "C")` lets the server stream rows without sorting
   ([benchmarks](benchmarks.md#p1--text-key-paging-was-quadratic-fixed)).
 
+## Change data capture (mode `cdc`)
+
+The PostgreSQL source reads its write-ahead log through a logical replication slot with the built-in `pgoutput`
+plugin. No extension, no trigger and no replication connection: SyncForge calls
+`pg_logical_slot_peek_binary_changes` over an ordinary session ([ADR-008](adr/008-cdc-with-peek-and-advance.md)).
+
+**Setup on the source:**
+
+```sql
+-- postgresql.conf: wal_level = logical (restart), max_replication_slots >= 1 per cdc pipeline
+ALTER ROLE sync_reader REPLICATION;                 -- slot functions need the REPLICATION attribute
+CREATE PUBLICATION syncforge FOR TABLE public.orders, public.lines;
+```
+
+```yaml
+    mode: cdc
+    cdc: { publication: syncforge }      # slot: syncforge_<pipeline> unless set
+```
+
+**How a run works:**
+1. The first run (or `--resync`) creates the slot, then copies every stream from a snapshot taken after the slot
+   existed (`full` mode, resumable page by page).
+2. Every run then applies the changes logged since the slot was created, in batches of whole source transactions,
+   in commit order. Each batch commits in one destination transaction with the log position (scope `@cdc`).
+3. Only at the next read, after the destination commit, does SyncForge advance the slot. A crash in between makes
+   the next run see those transactions again. Their commit position is at or before the checkpoint, so they are
+   skipped.
+
+The snapshot can already contain some changes that the log then replays. Every logged change carries the whole
+new row (upsert) or the key (delete), so replaying in commit order converges to the source.
+
+**Requirements and refusals** (all checked before anything is written, each with its remedy):
+- The publication must exist, publish inserts, updates and deletes, include every stream's table, and must not
+  filter rows (`WHERE`). With a column list, it must publish every synchronized column.
+- The table's replica identity must carry the stream key: the default identity with the key being the primary
+  key, an identity index on exactly the key columns, or `REPLICA IDENTITY FULL`.
+- `TRUNCATE` of a synchronized table stops the pipeline: it cannot be applied as row changes. Run `--resync`, or
+  publish without truncates (`publish = 'insert, update, delete'`) and accept that truncates are not replicated.
+- A dropped or renamed synchronized column, or a column whose type changed, stops the pipeline with the column
+  named (see [schema changes](guarantees.md)). Columns added to the source table are ignored until the
+  configuration includes them.
+- A slot that is missing, or ahead of the pipeline's checkpoint (another consumer used it), stops the pipeline:
+  changes may have been lost to it. `--resync` takes a new snapshot.
+
+**Large values.** PostgreSQL does not log a TOASTed value that an update left unchanged. SyncForge reads the
+current value of such columns from the source before applying the batch. A later change to that row is applied
+after it anyway; a row that no longer exists was deleted later, and that delete follows in the log.
+
+**Retention.** The slot makes the source keep WAL from the oldest unapplied change. A pipeline that stops running
+makes WAL grow without bound. Run it on a schedule (`run --every`), cap retention with `max_slot_wal_keep_size`,
+and remove the slot of a retired pipeline with `syncforge drop-slot -p <pipeline>`.
+
+**Memory.** A batch holds whole transactions: a single source transaction of N row changes is read and applied
+as one batch of N changes.
+
 ## PostgreSQL destination
 
 - **Privileges:** `SELECT, INSERT, UPDATE, DELETE` on each destination table. The first run creates the bookkeeping

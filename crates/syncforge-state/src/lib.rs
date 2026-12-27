@@ -10,7 +10,7 @@ use syncforge_core::state::{DeadLetter, RunStats, RunStatus, StateStore};
 use syncforge_core::{Error, Result};
 
 /// Schema version written by this build.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
@@ -49,6 +49,13 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL,
         consistent INTEGER NOT NULL,
         report TEXT NOT NULL
+    );",
+    // 2: the columns each stream synchronized, to detect source schema changes (2.0)
+    "CREATE TABLE stream_columns (
+        pipeline TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        columns TEXT NOT NULL,
+        PRIMARY KEY (pipeline, scope)
     );",
 ];
 
@@ -336,6 +343,32 @@ impl StateStore for SqliteState {
             .execute(
                 "DELETE FROM checkpoints WHERE pipeline = ?1 AND scope = ?2",
                 params![pipeline, scope],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn stream_columns(&mut self, pipeline: &str, scope: &str) -> Result<Option<Vec<String>>> {
+        let s: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT columns FROM stream_columns WHERE pipeline = ?1 AND scope = ?2",
+                params![pipeline, scope],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        s.map(|s| serde_json::from_str(&s).map_err(|e| Error::state(format!("state store: stream columns: {e}"))))
+            .transpose()
+    }
+
+    fn save_stream_columns(&mut self, pipeline: &str, scope: &str, columns: &[String]) -> Result<()> {
+        let json = serde_json::to_string(columns).map_err(|e| Error::internal(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT INTO stream_columns (pipeline, scope, columns) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (pipeline, scope) DO UPDATE SET columns = excluded.columns",
+                params![pipeline, scope, json],
             )
             .map_err(db_err)?;
         Ok(())

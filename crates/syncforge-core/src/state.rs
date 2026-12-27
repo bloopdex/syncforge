@@ -62,6 +62,9 @@ pub trait StateStore {
     fn save_checkpoint(&mut self, pipeline: &str, scope: &str, position: &Position, run: i64) -> Result<()>;
     fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()>;
     fn dead_letter(&mut self, letter: &DeadLetter) -> Result<()>;
+    /// The columns (`name:type`) a stream synchronized at its last run, if recorded.
+    fn stream_columns(&mut self, pipeline: &str, scope: &str) -> Result<Option<Vec<String>>>;
+    fn save_stream_columns(&mut self, pipeline: &str, scope: &str, columns: &[String]) -> Result<()>;
 }
 
 /// In-memory state store for tests.
@@ -70,6 +73,7 @@ pub struct MemoryState {
     pub runs: Vec<(String, RunStatus, RunStats, Option<String>)>,
     pub checkpoints: std::collections::BTreeMap<(String, String), Position>,
     pub dead_letters: Vec<DeadLetter>,
+    pub columns: std::collections::BTreeMap<(String, String), Vec<String>>,
 }
 
 impl StateStore for MemoryState {
@@ -99,6 +103,13 @@ impl StateStore for MemoryState {
     }
     fn dead_letter(&mut self, letter: &DeadLetter) -> Result<()> {
         self.dead_letters.push(letter.clone());
+        Ok(())
+    }
+    fn stream_columns(&mut self, pipeline: &str, scope: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.columns.get(&(pipeline.into(), scope.into())).cloned())
+    }
+    fn save_stream_columns(&mut self, pipeline: &str, scope: &str, columns: &[String]) -> Result<()> {
+        self.columns.insert((pipeline.into(), scope.into()), columns.to_vec());
         Ok(())
     }
 }

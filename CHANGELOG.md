@@ -6,6 +6,22 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+### Added
+- `mode: cdc` for PostgreSQL sources: a snapshot of every stream, then committed changes (inserts, updates,
+  deletes, key changes) read from a logical replication slot with pgoutput. Whole source transactions are applied
+  atomically in commit order, across streams. The slot is advanced only to a position the destination has
+  committed. New `cdc:` pipeline block (`publication`, optional `slot`). See docs/connectors.md and ADR-008.
+- `syncforge drop-slot` removes a CDC pipeline's replication slot.
+- Schema-change detection: an `incremental` or `cdc` run that finds a new or retyped source column stops before
+  reading, until `--resync` (or the old columns are listed under `columns:`).
+
+### Changed
+- Connector contract: `Destination::apply` takes all of the pipeline's stream bindings, and `Change::stream`
+  selects one, so a batch can span streams. `Source` gained `cdc_start`, `cdc_read` and `cdc_drop` (default:
+  unsupported).
+- State store schema version 2 (adds `stream_columns`); older state files are migrated on open.
+- In `mode: cdc`, `cursor`, `lookback_secs` and `soft_delete_column` are rejected (the log carries every change).
+
 ## [1.0.0] — 2026-12-27
 
 First stable release.

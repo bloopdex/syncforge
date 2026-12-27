@@ -100,9 +100,16 @@ fn values_round_trip_exactly_and_replays_are_no_ops() {
     d.lock("p").unwrap();
     d.prepare("p", std::slice::from_ref(&b)).unwrap();
     let cp = Position(serde_json::json!({"n": 1}));
-    assert_eq!(d.apply("p", "t", &b, &rows, &cp).unwrap().upserted, 2);
     assert_eq!(
-        d.apply("p", "t", &b, &rows, &cp).unwrap().upserted,
+        d.apply("p", "t", std::slice::from_ref(&b), &rows, &cp)
+            .unwrap()
+            .upserted,
+        2
+    );
+    assert_eq!(
+        d.apply("p", "t", std::slice::from_ref(&b), &rows, &cp)
+            .unwrap()
+            .upserted,
         0,
         "identical rows are not rewritten"
     );
@@ -147,7 +154,7 @@ fn nan_is_refused_not_stored_as_null() {
         .apply(
             "p",
             "t",
-            &b,
+            std::slice::from_ref(&b),
             &[up(vec![Value::Int(1), Value::Float(f64::NAN)])],
             &Position::start(),
         )
@@ -215,7 +222,7 @@ fn case_only_change_in_a_nocase_column_is_applied() {
         d.apply(
             "p",
             "t",
-            &b,
+            std::slice::from_ref(&b),
             &[up(vec![Value::Int(1), Value::Text(v.into())])],
             &Position::start(),
         )

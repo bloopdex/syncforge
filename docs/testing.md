@@ -66,7 +66,10 @@ Each required failure scenario, and the test that proves the behavior. All of th
 | F15 | Connector timeout | Statement timeout is retried with backoff; the run completes | `statement_timeouts_are_retried` |
 | F16 | Partial batch failure | A batch commits entirely or not at all; with dead letters, the valid part commits | F1, F9 |
 | F17 | Unexpected deletion | Destination rows deleted by hand are restored by the next full run, and reconcile reports them; a destination reset (checkpoint gone) is refused until `--resync` | `reconcile_reports_exact_differences`, `reset_destination_is_detected_and_needs_explicit_resync` |
-| F18 | Long interruption | v1 holds no server-side resources between runs (no replication slots), so any outage length resumes from the checkpoint. For incremental mode, the lookback window covers late commits, not outage length | F1/F3 (resume is independent of elapsed time) |
+| F18 | Long interruption | `full` and `incremental` hold no server-side resources between runs, so any outage length resumes from the checkpoint (the lookback window covers late commits, not outage length). `cdc` resumes from its slot, which retains WAL meanwhile; a slot lost during the outage is refused until `--resync` | F1/F3 (resume is independent of elapsed time), F20 |
+| F19 | Crash during CDC snapshot or log apply | Resumes the snapshot where it stopped, then the log from the committed position; nothing is lost, duplicated or applied out of order | `cdc_survives_crashes_in_snapshot_and_log_apply` (snapshot + 5 points), `cdc_applies_logged_changes_in_commit_order` (crash before the slot advance) |
+| F20 | Replication slot lost or ahead of the checkpoint | Refused with a state error and the `--resync` remedy; `--resync` re-snapshots | `cdc_lost_slot_is_refused_until_resync`, `cdc_applies_logged_changes_in_commit_order` |
+| F21 | Source column added between runs | `incremental`/`cdc` stop before reading; `--resync` re-copies every row with the new column | `added_source_column_is_never_half_synchronized` |
 
 Other behavior with dedicated tests:
 - One runner per pipeline: `concurrent_runner_is_refused`.

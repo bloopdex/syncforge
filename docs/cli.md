@@ -71,6 +71,16 @@ syncforge dead-letters [-p PIPELINE] [--limit 50]
 
 Records rejected under `on_invalid: dead_letter`: run, stream, key and the reason.
 
+### `drop-slot`
+
+```
+syncforge drop-slot [-p PIPELINE]
+```
+
+For a `mode: cdc` pipeline: drops its replication slot on the source, so the source stops retaining WAL for it.
+Use it when you retire the pipeline or pause it for long. The next run then refuses until `--resync`, which takes a
+new snapshot. Prints whether a slot was dropped; dropping a slot that does not exist is not an error.
+
 ## Exit codes
 
 | Code | Meaning |

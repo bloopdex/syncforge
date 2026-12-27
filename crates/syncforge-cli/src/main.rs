@@ -103,6 +103,13 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Remove a cdc pipeline's replication slot, so the source stops retaining WAL for it. The pipeline's next
+    /// run then needs --resync (a new snapshot).
+    DropSlot {
+        /// Pipeline name; may be omitted when the file defines only one.
+        #[arg(short, long)]
+        pipeline: Option<String>,
+    },
 }
 
 fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
@@ -341,6 +348,20 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
                         )
                     })
                     .collect()
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::DropSlot { pipeline } => {
+            let p = cfg.pipeline_or_only(pipeline.as_deref())?;
+            let cdc = p
+                .cdc
+                .as_ref()
+                .ok_or_else(|| Error::config(format!("pipeline {} does not use mode cdc", p.name)))?;
+            let dropped = make_source(&p.source)?.cdc_drop(cdc)?;
+            let v = json!({"pipeline": p.name, "slot": cdc.slot, "dropped": dropped});
+            print(cli, &v, || match dropped {
+                true => format!("dropped replication slot {}; the next run needs --resync\n", cdc.slot),
+                false => format!("replication slot {} did not exist\n", cdc.slot),
             });
             Ok(ExitCode::SUCCESS)
         }

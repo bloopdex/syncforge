@@ -35,7 +35,17 @@ struct PipelineWire {
     on_invalid: Option<String>,
     #[serde(default)]
     retry: Option<RetryWire>,
+    #[serde(default)]
+    cdc: Option<CdcWire>,
     streams: Vec<StreamWire>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CdcWire {
+    publication: String,
+    #[serde(default)]
+    slot: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +113,8 @@ pub struct Config {
 pub enum Mode {
     Full,
     Incremental,
+    /// A snapshot, then the source's change log (PostgreSQL: a logical replication slot).
+    Cdc,
 }
 
 impl Mode {
@@ -110,6 +122,7 @@ impl Mode {
         match self {
             Mode::Full => "full",
             Mode::Incremental => "incremental",
+            Mode::Cdc => "cdc",
         }
     }
 }
@@ -196,7 +209,25 @@ pub struct PipelineConfig {
     pub batch_size: usize,
     pub on_invalid: OnInvalid,
     pub retry: RetryPolicy,
+    /// Set exactly when `mode` is `cdc`.
+    pub cdc: Option<CdcConfig>,
     pub streams: Vec<StreamConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdcConfig {
+    /// A publication the user created on the source, covering every stream's table.
+    pub publication: String,
+    /// The replication slot SyncForge owns: created by the first run, removed by `syncforge drop-slot`.
+    pub slot: String,
+}
+
+/// A lowercase SQL name, usable unquoted in pgoutput's option list.
+fn is_plain_name(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// Known connector kinds and what they can be used as.
@@ -282,9 +313,10 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
         let mode = match p.mode.as_str() {
             "full" => Mode::Full,
             "incremental" => Mode::Incremental,
+            "cdc" => Mode::Cdc,
             other => {
                 errors.push(format!(
-                    "{at}.mode: unknown mode '{other}' (expected full or incremental)"
+                    "{at}.mode: unknown mode '{other}' (expected full, incremental or cdc)"
                 ));
                 Mode::Full
             }
@@ -302,6 +334,35 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 ));
                 OnInvalid::Fail
             }
+        };
+        let cdc = match (mode, p.cdc) {
+            (Mode::Cdc, Some(c)) => {
+                let slot = c.slot.unwrap_or_else(|| {
+                    let mut s = format!("syncforge_{}", p.name.to_ascii_lowercase().replace('-', "_"));
+                    s.truncate(63);
+                    s
+                });
+                for (field, v) in [("publication", &c.publication), ("slot", &slot)] {
+                    if !is_plain_name(v) {
+                        errors.push(format!(
+                            "{at}.cdc.{field}: '{v}' must be 1-63 lowercase letters, digits or '_', not starting with a digit"
+                        ));
+                    }
+                }
+                Some(CdcConfig {
+                    publication: c.publication,
+                    slot,
+                })
+            }
+            (Mode::Cdc, None) => {
+                errors.push(format!("{at}.cdc: mode cdc needs a cdc block naming the publication"));
+                None
+            }
+            (_, Some(_)) => {
+                errors.push(format!("{at}.cdc: only mode cdc uses a cdc block"));
+                None
+            }
+            (_, None) => None,
         };
         let mut retry = RetryPolicy::default();
         if let Some(r) = p.retry {
@@ -341,7 +402,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                 Mode::Incremental if s.cursor.is_none() => {
                     errors.push(format!("{sat}.cursor: incremental mode needs a cursor column"))
                 }
-                Mode::Full if s.cursor.is_some() => {
+                Mode::Full | Mode::Cdc if s.cursor.is_some() => {
                     errors.push(format!("{sat}.cursor: only incremental mode uses a cursor"))
                 }
                 _ => {}
@@ -351,8 +412,11 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
                     "{sat}.delete_missing: only full mode can detect deletes by absence (use soft_delete_column)"
                 ));
             }
-            if mode == Mode::Full && s.soft_delete_column.is_some() {
+            if mode != Mode::Incremental && s.soft_delete_column.is_some() {
                 errors.push(format!("{sat}.soft_delete_column: only incremental mode uses it"));
+            }
+            if mode == Mode::Cdc && s.lookback_secs.is_some() {
+                errors.push(format!("{sat}.lookback_secs: only incremental mode uses it"));
             }
             if let Some(k) = &s.key
                 && k.is_empty()
@@ -385,6 +449,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             batch_size,
             on_invalid,
             retry,
+            cdc,
             streams,
         });
     }

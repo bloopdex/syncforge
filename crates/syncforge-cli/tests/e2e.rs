@@ -785,3 +785,163 @@ fn least_privilege_roles_are_enough() {
     assert!(o.status.success(), "{}", stderr(&o));
     env.assert_equal("orders");
 }
+
+fn cdc_cfg() -> String {
+    "version: 1
+pipelines:
+  - name: orders
+    source: { kind: postgres, url: \"SRC_URL\", tls: disable }
+    destination: { kind: postgres, url: \"DST_URL\", tls: disable }
+    mode: cdc
+    cdc: { publication: sf_pub }
+    batch_size: 50
+    retry: { max_attempts: 4, initial_backoff_ms: 10, max_backoff_ms: 50 }
+    streams:
+      - source: public.orders
+      - source: public.lines
+"
+    .to_string()
+}
+
+const LINES: &str = "CREATE TABLE lines (order_id bigint, n int, qty int NOT NULL, PRIMARY KEY (order_id, n));";
+
+fn seed_cdc(env: &Env, n: i64) {
+    seed(env, n);
+    env.pg.exec("src", LINES);
+    env.pg.exec("dst", LINES);
+    env.pg.exec(
+        "src",
+        &format!(
+            "INSERT INTO lines SELECT g, k, g + k FROM generate_series(1, {n}) g, generate_series(1, 2) k;
+             CREATE PUBLICATION sf_pub FOR TABLE orders, lines;"
+        ),
+    );
+}
+
+/// A burst of changes across both tables, some in multi-statement transactions.
+fn cdc_changes(env: &Env, round: i64) {
+    env.pg.exec(
+        "src",
+        &format!(
+            "UPDATE orders SET total = total + 1, status = 'r{round}' WHERE id % 7 = {m};
+             DELETE FROM orders WHERE id = {round} * 3;
+             INSERT INTO orders (id, customer) VALUES (100000 + {round}, 'new {round}');
+             BEGIN;
+               INSERT INTO lines VALUES (100000 + {round}, 1, 5);
+               UPDATE lines SET qty = qty * 2 WHERE order_id % 11 = {m};
+               DELETE FROM lines WHERE order_id = {round} * 3;
+             COMMIT;
+             UPDATE orders SET id = 200000 + {round} WHERE id = {round} * 5;",
+            m = round % 7
+        ),
+    );
+}
+
+fn assert_cdc_equal(env: &Env) {
+    env.assert_equal("orders");
+    env.assert_equal("lines");
+}
+
+/// F19: CDC — snapshot interrupted by a crash while the source keeps changing, then crashes at every step of
+/// the log-apply protocol. Every run after a crash converges to the source.
+#[test]
+fn cdc_survives_crashes_in_snapshot_and_log_apply() {
+    let Some(env) = Env::new() else { return };
+    seed_cdc(&env, 400);
+    let cfg = env.config(&cdc_cfg());
+    // Crash in the middle of the snapshot (third committed page), with source writes before the restart.
+    let o = syncforge(&cfg, &["run"], Some("after_apply:exit:3"));
+    assert_eq!(o.status.code(), Some(CRASH), "{}", stderr(&o));
+    cdc_changes(&env, 1);
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["status"], "succeeded", "{r}");
+    assert_cdc_equal(&env);
+    let mut round = 2;
+    for point in [
+        "after_read",
+        "before_apply",
+        "before_commit",
+        "after_apply",
+        "after_state",
+    ] {
+        cdc_changes(&env, round);
+        let o = syncforge(&cfg, &["run"], Some(&format!("{point}:exit:1")));
+        assert_eq!(o.status.code(), Some(CRASH), "{point}: {}", stderr(&o));
+        cdc_changes(&env, round + 1);
+        let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+        assert_eq!(r[0]["status"], "succeeded", "{point}: {r}");
+        assert_cdc_equal(&env);
+        round += 2;
+    }
+    // Nothing new: a run reads and applies nothing.
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(r[0]["stats"]["records_read"], 0, "{r}");
+    let rec = ok(&syncforge(&cfg, &["--json", "reconcile"], None));
+    assert_eq!(rec["consistent"], true, "{rec}");
+}
+
+/// The slot is SyncForge's: dropping it is explicit, and a pipeline whose slot vanished refuses to continue
+/// (changes in between are lost to it) until --resync takes a new snapshot.
+#[test]
+fn cdc_lost_slot_is_refused_until_resync() {
+    let Some(env) = Env::new() else { return };
+    seed_cdc(&env, 50);
+    let cfg = env.config(&cdc_cfg());
+    ok(&syncforge(&cfg, &["run"], None));
+    let o = syncforge(&cfg, &["--json", "drop-slot"], None);
+    assert_eq!(ok(&o)["dropped"], true);
+    env.pg.exec("src", "UPDATE orders SET total = 0 WHERE id = 1");
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("replication slot syncforge_orders does not exist"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("--resync"));
+    ok(&syncforge(&cfg, &["run", "--resync"], None));
+    assert_cdc_equal(&env);
+    env.pg.exec("src", "DELETE FROM lines WHERE order_id < 10");
+    ok(&syncforge(&cfg, &["run"], None));
+    assert_cdc_equal(&env);
+    assert_eq!(ok(&syncforge(&cfg, &["--json", "drop-slot"], None))["dropped"], true);
+    assert_eq!(
+        env.pg.scalar_i64("src", "SELECT count(*) FROM pg_replication_slots"),
+        0,
+        "no slot left behind"
+    );
+}
+
+/// Schema evolution: incremental and cdc runs only copy rows that change, so a column added at the source would
+/// be missing from every row copied earlier. The stream is refused, with the remedy, until --resync.
+#[test]
+fn added_source_column_is_never_half_synchronized() {
+    for cdc in [false, true] {
+        let Some(env) = Env::new() else { return };
+        let cfg = if cdc {
+            seed_cdc(&env, 60);
+            env.config(&cdc_cfg())
+        } else {
+            seed(&env, 60);
+            env.config(&incr_cfg(300))
+        };
+        ok(&syncforge(&cfg, &["run"], None));
+        env.pg
+            .exec("src", "ALTER TABLE orders ADD COLUMN region text NOT NULL DEFAULT 'eu'");
+        env.pg.exec("dst", "ALTER TABLE orders ADD COLUMN region text");
+        env.pg
+            .exec("src", "UPDATE orders SET total = 1, updated_at = now() WHERE id = 1");
+        let before = env.digest("dst", "orders");
+        let o = syncforge(&cfg, &["run"], None);
+        assert_eq!(o.status.code(), Some(1), "cdc={cdc}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("region") && stderr(&o).contains("--resync"),
+            "{}",
+            stderr(&o)
+        );
+        assert_eq!(env.digest("dst", "orders"), before, "cdc={cdc}: nothing written");
+        ok(&syncforge(&cfg, &["run", "--resync"], None));
+        env.assert_equal("orders");
+        ok(&syncforge(&cfg, &["run"], None));
+    }
+}

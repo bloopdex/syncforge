@@ -93,8 +93,7 @@ More examples, including incremental sync and SQLite destinations, are in [`exam
 |---|---|---|---|
 | `full` | Every row, in key order, through one server-side cursor | With `delete_missing: true` | Tables up to millions of rows; exact mirrors |
 | `incremental` | Rows whose cursor column (`updated_at`, a sequence…) moved since the last run | Through a soft-delete column | Large tables with a reliable change timestamp |
-
-Change-data capture from the PostgreSQL WAL is planned for v2.
+| `cdc` | Committed changes from the PostgreSQL WAL through a logical replication slot (pgoutput), after a first snapshot | Yes, every delete | Exact replicas that need deletes and source transactions applied whole, in commit order ([setup](docs/connectors.md#change-data-capture-mode-cdc)) |
 
 ## Documentation
 
@@ -105,7 +104,7 @@ Change-data capture from the PostgreSQL WAL is planned for v2.
 | [Guarantees](docs/guarantees.md) | Promises, limits and recovery behavior |
 | [Connectors](docs/connectors.md) | Type mappings, privileges and per-database behavior |
 | [Security](docs/security.md) | Threat model and controls |
-| [Testing](docs/testing.md) | The test suite and the 18 failure scenarios |
+| [Testing](docs/testing.md) | The test suite and the 21 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
 | [Decisions](docs/adr) | Architecture decision records |

@@ -14,26 +14,29 @@ pub mod state;
 
 pub use error::{Error, ErrorKind, Result};
 
-use model::{Change, Op, Schema};
+use connector::StreamBinding;
+use model::{Change, Op};
 use std::collections::HashSet;
 
-/// Splits a batch into consecutive segments that each have one operation and no repeated key, so a destination
-/// can apply each segment as one set-based statement and still honor the batch's order.
-pub fn segments<'a>(changes: &'a [Change], schema: &Schema) -> Vec<(Op, &'a [Change])> {
+/// Splits a batch into consecutive segments that each have one stream, one operation and no repeated key, so a
+/// destination can apply each segment as one set-based statement and still honor the batch's order.
+/// `Change::stream` indexes `bindings`; every segment is `(stream, op, changes)`.
+pub fn segments<'a>(changes: &'a [Change], bindings: &[StreamBinding]) -> Vec<(usize, Op, &'a [Change])> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut keys = HashSet::new();
     for (i, c) in changes.iter().enumerate() {
-        let k = c.record.key(schema).hash_hex();
-        if i > start && (c.op != changes[start].op || keys.contains(&k)) {
-            out.push((changes[start].op, &changes[start..i]));
+        let k = c.record.key(&bindings[c.stream].schema).hash_hex();
+        let first = &changes[start];
+        if i > start && (c.stream != first.stream || c.op != first.op || keys.contains(&k)) {
+            out.push((first.stream, first.op, &changes[start..i]));
             start = i;
             keys.clear();
         }
         keys.insert(k);
     }
     if start < changes.len() {
-        out.push((changes[start].op, &changes[start..]));
+        out.push((changes[start].stream, changes[start].op, &changes[start..]));
     }
     out
 }
@@ -41,35 +44,64 @@ pub fn segments<'a>(changes: &'a [Change], schema: &Schema) -> Vec<(Op, &'a [Cha
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{Column, LogicalType, Record, Value};
+    use config::StreamConfig;
+    use model::{Column, LogicalType, Record, Schema, Value};
 
     #[test]
-    fn segments_split_on_op_change_and_repeated_key() {
-        let schema = Schema {
-            columns: vec![Column {
-                name: "id".into(),
-                ty: LogicalType::Int,
-                nullable: false,
-                native_type: "int".into(),
-            }],
-            key: vec![0],
+    fn segments_split_on_stream_op_change_and_repeated_key() {
+        let binding = |index| StreamBinding {
+            index,
+            config: StreamConfig {
+                source: "t".into(),
+                destination: format!("t{index}"),
+                key: None,
+                columns: None,
+                cursor: None,
+                lookback: None,
+                delete_missing: false,
+                soft_delete_column: None,
+            },
+            schema: Schema {
+                columns: vec![Column {
+                    name: "id".into(),
+                    ty: LogicalType::Int,
+                    nullable: false,
+                    native_type: "int".into(),
+                }],
+                key: vec![0],
+            },
         };
-        let c = |op, id| Change {
-            stream: 0,
+        let bindings = [binding(0), binding(1)];
+        let c = |stream, op, id| Change {
+            stream,
             op,
             record: Record {
                 values: vec![Value::Int(id)],
             },
         };
         let batch = vec![
-            c(Op::Upsert, 1),
-            c(Op::Upsert, 2),
-            c(Op::Upsert, 1),
-            c(Op::Delete, 2),
-            c(Op::Delete, 3),
+            c(0, Op::Upsert, 1),
+            c(0, Op::Upsert, 2),
+            c(0, Op::Upsert, 1),
+            c(0, Op::Delete, 2),
+            c(0, Op::Delete, 3),
+            c(1, Op::Delete, 3),
+            c(0, Op::Delete, 4),
         ];
-        let segs: Vec<_> = segments(&batch, &schema).iter().map(|(op, s)| (*op, s.len())).collect();
-        assert_eq!(segs, vec![(Op::Upsert, 2), (Op::Upsert, 1), (Op::Delete, 2)]);
-        assert!(segments(&[], &schema).is_empty());
+        let segs: Vec<_> = segments(&batch, &bindings)
+            .iter()
+            .map(|(s, op, c)| (*s, *op, c.len()))
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                (0, Op::Upsert, 2),
+                (0, Op::Upsert, 1),
+                (0, Op::Delete, 2),
+                (1, Op::Delete, 1),
+                (0, Op::Delete, 1)
+            ]
+        );
+        assert!(segments(&[], &bindings).is_empty());
     }
 }

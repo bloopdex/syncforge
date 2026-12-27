@@ -40,6 +40,8 @@ struct DestTable {
     types: Vec<LogicalType>,
     /// Native type of each synchronized json/jsonb column (None for other columns).
     json_native: Vec<Option<String>>,
+    upsert_sql: String,
+    delete_sql: String,
 }
 
 impl PgDestination {
@@ -147,6 +149,67 @@ fn lossy(src: &Column, dst: &Column) -> Option<&'static str> {
         (a, b) if a != b => Some("the types differ"),
         _ => None,
     }
+}
+
+/// The upsert and delete statements of one stream, each taking one JSON array parameter (built at prepare).
+fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) -> (String, String) {
+    let tbl = &t.qualified;
+    let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
+    let key_cols: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
+    let non_key: Vec<&String> = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !b.schema.key.contains(i))
+        .map(|(_, c)| c)
+        .collect();
+    let select: Vec<String> = b
+        .schema
+        .columns
+        .iter()
+        .zip(json_native)
+        .map(|(c, j)| match j {
+            Some(native) => format!("(e->>{})::{native}", quote_literal(&c.name)),
+            None => format!("r.{}", quote_ident(&c.name)),
+        })
+        .collect();
+    let upsert_sql = {
+        let conflict = if non_key.is_empty() {
+            "DO NOTHING".to_string()
+        } else {
+            let set: Vec<String> = non_key.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
+            // Compare exact text forms under a binary collation: `json` has no equality operator, and citext or
+            // case-insensitive collations would call a real change "equal" and skip it.
+            let cur: Vec<String> = non_key
+                .iter()
+                .map(|c| format!("({tbl}.{c})::text COLLATE \"C\""))
+                .collect();
+            let new: Vec<String> = non_key
+                .iter()
+                .map(|c| format!("(EXCLUDED.{c})::text COLLATE \"C\""))
+                .collect();
+            format!(
+                "DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})",
+                set.join(", "),
+                cur.join(", "),
+                new.join(", ")
+            )
+        };
+        format!(
+            "INSERT INTO {tbl} ({c}) SELECT {sel} FROM jsonb_array_elements($1::text::jsonb) e, \
+             LATERAL jsonb_populate_record(NULL::{tbl}, e) r ON CONFLICT ({k}) {conflict}",
+            c = cols.join(", "),
+            sel = select.join(", "),
+            k = key_cols.join(", ")
+        )
+    };
+    let delete_sql = {
+        let on: Vec<String> = key_cols.iter().map(|k| format!("t.{k} = r.{k}")).collect();
+        format!(
+            "DELETE FROM {tbl} t USING jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r WHERE {}",
+            on.join(" AND ")
+        )
+    };
+    (upsert_sql, delete_sql)
 }
 
 /// One JSON array element per change. json/jsonb destination columns carry the value's JSON *text* (read back with
@@ -258,12 +321,15 @@ impl Destination for PgDestination {
                     )));
                 }
             }
+            let (upsert_sql, delete_sql) = statements(&info, &json_native, b);
             self.tables.insert(
                 b.scope().to_string(),
                 DestTable {
                     info,
                     types,
                     json_native,
+                    upsert_sql,
+                    delete_sql,
                 },
             );
         }
@@ -290,83 +356,33 @@ impl Destination for PgDestination {
         &mut self,
         pipeline: &str,
         scope: &str,
-        b: &StreamBinding,
+        bindings: &[StreamBinding],
         changes: &[Change],
         checkpoint: &Position,
     ) -> Result<ApplyStats> {
-        let t = self.table(b)?;
-        let tbl = &t.info.qualified;
-        let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
-        let key_cols: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
-        let non_key: Vec<&String> = cols
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !b.schema.key.contains(i))
-            .map(|(_, c)| c)
-            .collect();
-        let select: Vec<String> = b
-            .schema
-            .columns
-            .iter()
-            .zip(&t.json_native)
-            .map(|(c, j)| match j {
-                Some(native) => format!("(e->>{})::{native}", quote_literal(&c.name)),
-                None => format!("r.{}", quote_ident(&c.name)),
-            })
-            .collect();
-        let upsert_sql = {
-            let conflict = if non_key.is_empty() {
-                "DO NOTHING".to_string()
-            } else {
-                let set: Vec<String> = non_key.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
-                // Compare exact text forms under a binary collation: `json` has no equality operator, and citext or
-                // case-insensitive collations would call a real change "equal" and skip it.
-                let cur: Vec<String> = non_key
-                    .iter()
-                    .map(|c| format!("({tbl}.{c})::text COLLATE \"C\""))
-                    .collect();
-                let new: Vec<String> = non_key
-                    .iter()
-                    .map(|c| format!("(EXCLUDED.{c})::text COLLATE \"C\""))
-                    .collect();
-                format!(
-                    "DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})",
-                    set.join(", "),
-                    cur.join(", "),
-                    new.join(", ")
-                )
+        // Statements and payloads are built before the transaction opens.
+        let mut stmts = Vec::new();
+        for (s, op, seg) in segments(changes, bindings) {
+            let b = &bindings[s];
+            let t = self
+                .tables
+                .get(b.scope())
+                .ok_or_else(|| Error::internal(format!("stream {} used before prepare", b.scope())))?;
+            let (sql, key_only) = match op {
+                Op::Upsert => (t.upsert_sql.clone(), false),
+                Op::Delete => (t.delete_sql.clone(), true),
             };
-            format!(
-                "INSERT INTO {tbl} ({c}) SELECT {sel} FROM jsonb_array_elements($1::text::jsonb) e, \
-                 LATERAL jsonb_populate_record(NULL::{tbl}, e) r ON CONFLICT ({k}) {conflict}",
-                c = cols.join(", "),
-                sel = select.join(", "),
-                k = key_cols.join(", ")
-            )
-        };
-        let delete_sql = {
-            let on: Vec<String> = key_cols.iter().map(|k| format!("t.{k} = r.{k}")).collect();
-            format!(
-                "DELETE FROM {tbl} t USING jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r WHERE {}",
-                on.join(" AND ")
-            )
-        };
+            stmts.push((op, sql, payload(b, &t.json_native, seg, key_only)));
+        }
         let pos = checkpoint.to_json_string();
         self.with_client(|c, ctx| {
             let mut tx = c.transaction().map_err(|e| pg_error(e, ctx))?;
             let mut stats = ApplyStats::default();
-            for (op, seg) in segments(changes, &b.schema) {
+            for (op, sql, data) in &stmts {
+                let n = tx.execute(sql.as_str(), &[data]).map_err(|e| pg_error(e, ctx))?;
                 match op {
-                    Op::Upsert => {
-                        stats.upserted += tx
-                            .execute(&upsert_sql, &[&payload(b, &t.json_native, seg, false)])
-                            .map_err(|e| pg_error(e, ctx))?;
-                    }
-                    Op::Delete => {
-                        stats.deleted += tx
-                            .execute(&delete_sql, &[&payload(b, &t.json_native, seg, true)])
-                            .map_err(|e| pg_error(e, ctx))?;
-                    }
+                    Op::Upsert => stats.upserted += n,
+                    Op::Delete => stats.deleted += n,
                 }
             }
             tx.execute(
