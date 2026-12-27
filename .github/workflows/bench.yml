@@ -1,0 +1,49 @@
+# Benchmarks on hosted runners, on demand (docs/benchmarks.md). Hosted runners are shared machines: use the
+# numbers to compare scenarios within one run, not across runs.
+
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: rows per table
+        default: '100000'
+      scenarios:
+        description: comma-separated scenarios (empty = all)
+        default: 'headroom'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate PostgreSQL server binaries
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="$(ls -d "/c/Program Files/PostgreSQL/"*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
+          else
+            bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$bin" >> "$GITHUB_ENV"
+          fi
+      - name: Run
+        shell: bash
+        env:
+          ROWS: ${{ inputs.rows }}
+          SCENARIOS: ${{ inputs.scenarios }}
+        run: |
+          case "$ROWS" in ''|*[!0-9]*) echo "rows must be a number"; exit 1;; esac
+          cargo run -q --release -p syncforge-bench -- "$ROWS" ${SCENARIOS:+"$SCENARIOS"} | tee bench.jsonl
+          { echo '```'; cat bench.jsonl; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

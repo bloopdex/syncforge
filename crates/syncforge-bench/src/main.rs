@@ -305,4 +305,112 @@ fn main() {
         let (el, st) = b.run(&p, &mut d);
         report("full_pg_sqlite", n, el, st);
     }
+    if want("headroom") {
+        // v3 decision data (docs/benchmarks.md): how much of a copy is reading, and do concurrent streams scale?
+        let p = pipeline(
+            "headroom",
+            src.clone(),
+            dst.clone(),
+            Mode::Full,
+            1000,
+            stream("orders", "orders", None),
+        );
+        let mut s = PgSource::new(src.clone());
+        let schema = s.discover(&p.streams[0], Mode::Full).unwrap();
+        let bind = StreamBinding {
+            index: 0,
+            config: p.streams[0].clone(),
+            schema,
+        };
+        let t = Instant::now();
+        let mut ss = OrderedScan::new("source", &bind, 1000, None, |a, k| s.scan(&bind, a, k));
+        let mut rows = 0u64;
+        while ss.next_record().unwrap().is_some() {
+            rows += 1;
+        }
+        report("headroom_source_scan_only", rows, t.elapsed(), json!({}));
+        b.pg.exec("dst", "TRUNCATE orders;");
+        let (el, st) = b.pg_run(&p);
+        report("headroom_full_copy", n, el, st);
+
+        const K: usize = 4;
+        for i in 0..K {
+            b.pg.exec(
+                "src",
+                &format!(
+                    "CREATE TABLE orders_{i} AS SELECT * FROM orders; ALTER TABLE orders_{i} ADD PRIMARY KEY (id);"
+                ),
+            );
+            b.pg.exec("dst", &format!("CREATE TABLE orders_{i} (LIKE orders INCLUDING ALL);"));
+        }
+        // Settle autovacuum's work on the new tables first, so it does not land inside one variant only.
+        b.pg.exec("src", "VACUUM ANALYZE;");
+        let table = |i: usize| stream(&format!("orders_{i}"), &format!("orders_{i}"), None);
+        let fresh = || {
+            for i in 0..K {
+                b.pg.exec("dst", &format!("TRUNCATE orders_{i};"));
+            }
+            b.pg.exec("dst", "VACUUM ANALYZE;");
+        };
+        for round in 0..2 {
+            fresh();
+            let t = Instant::now();
+            for i in 0..K {
+                b.pg_run(&pipeline(
+                    &format!("one{i}r{round}"),
+                    src.clone(),
+                    dst.clone(),
+                    Mode::Full,
+                    1000,
+                    table(i),
+                ));
+            }
+            report("headroom_4_pipelines_in_series", n * K as u64, t.elapsed(), json!({}));
+            fresh();
+            let mut seq = pipeline(
+                &format!("seq_r{round}"),
+                src.clone(),
+                dst.clone(),
+                Mode::Full,
+                1000,
+                table(0),
+            );
+            seq.streams = (0..K).map(table).collect();
+            let (el, st) = b.pg_run(&seq);
+            report("headroom_4_streams_one_pipeline", n * K as u64, el, st);
+            fresh();
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for i in 0..K {
+                    let p = pipeline(
+                        &format!("par{i}r{round}"),
+                        src.clone(),
+                        dst.clone(),
+                        Mode::Full,
+                        1000,
+                        table(i),
+                    );
+                    let (path, log) = (b.dir.path().join(format!("par{i}.db")), b.log.clone());
+                    sc.spawn(move || {
+                        let (mut s, mut d) = (
+                            PgSource::new(p.source.clone()),
+                            PgDestination::new(p.destination.clone()),
+                        );
+                        let mut state = SqliteState::open(&path).unwrap();
+                        let r = Engine::new(&p, &mut s, &mut d, &mut state, log)
+                            .run(RunOptions::default())
+                            .unwrap();
+                        assert!(r.error.is_none(), "{:?}", r.error);
+                    });
+                }
+            });
+            let cpus = std::thread::available_parallelism().map_or(0, |c| c.get());
+            report(
+                "headroom_4_pipelines_concurrent",
+                n * K as u64,
+                t.elapsed(),
+                json!({"threads": K, "cpus": cpus}),
+            );
+        }
+    }
 }
