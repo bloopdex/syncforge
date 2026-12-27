@@ -6,6 +6,11 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+## [4.0.0] — 2026-12-27
+
+Bidirectional sync between two PostgreSQL databases (ADR-011), a management API (ADR-012), a library API that is
+stable from here on (ADR-013) and more release platforms. Measured against 3.0.0 in docs/benchmarks.md.
+
 ### Added
 - Bidirectional sync between two PostgreSQL databases (ADR-011): two cdc pipelines with `cdc: { bidirectional: true }`.
   Changes one direction applied are never sent back (replication origins; PostgreSQL 16+). Concurrent writes
@@ -30,6 +35,13 @@ options, exit codes, `--json` output fields) are the public interface.
   `CdcConfig.bidirectional`; new variant `OnConflict::Latest`.
 - The configuration format stays `version: 1`: every 4.0 addition is optional and defaults to 3.x behavior, so
   no migration is needed (ADR-013).
+
+### Upgrading from 3.x
+- Configuration files and state stores keep working unchanged; nothing new is on unless configured.
+- Library users: struct literals and exhaustive matches of the types listed above no longer compile; use the
+  constructors and add `_` arms. Connectors written that way keep compiling through 4.x.
+- CDC checkpoints may now be ahead of the last change read (the server's flushed WAL position). A 3.x runner
+  can resume from them, but run one version per pipeline.
 
 ## [3.0.0] — 2026-12-27
 
@@ -137,7 +149,8 @@ First stable release.
 - `reconcile` reported soft-deleted source rows as missing.
 - Failing to re-take the run lock after a reconnect was final; it is now retried.
 
-[Unreleased]: https://github.com/bloopdex/syncforge/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/bloopdex/syncforge/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/bloopdex/syncforge/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/bloopdex/syncforge/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/bloopdex/syncforge/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/bloopdex/syncforge/releases/tag/v1.0.0

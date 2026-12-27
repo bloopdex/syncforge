@@ -11,7 +11,7 @@ between sessions.
 cargo build --release -p syncforge-bench
 SYNCFORGE_PG_BIN=/path/to/postgres/bin ./target/release/syncforge-bench [rows] [scenarios]
 # scenarios (comma-separated, default all): full_pg_pg, batch_sizes, text_keys, incremental, conflicts, cdc,
-#   reconcile, sqlite, headroom
+#   reconcile, sqlite, latest, headroom, partition
 ```
 
 The harness starts a throwaway PostgreSQL cluster (`fsync=off`, source and destination databases in the **same**
@@ -36,6 +36,7 @@ runs on Linux and Windows; hosted runners are shared, so compare scenarios withi
 | `full_pg_sqlite` | Full copy into a SQLite file |
 | `conflicts_{overwrite,detect}_{initial,unchanged_rerun}` | The full copy and rerun without and with conflict detection (`on_conflict: fail`, ADR-009) |
 | `cdc_snapshot` / `_1pct_changed_one_txn` / `_single_row_txns` / `_no_change` | CDC: first run (slot + snapshot), then the log after one 1% `UPDATE`, after 1000 one-row transactions, and with nothing to read |
+| `cdc_latest_snapshot` / `_1pct_changed_one_txn` | The CDC snapshot and a 1% change batch under `on_conflict: latest` (ADR-011): rows locked and their last writer read before applying |
 | `headroom_*` | What parallel execution could buy (v3): a source scan alone, one copy, then four 100k-row tables as one four-stream pipeline, as four pipelines in series and as four pipelines on four threads (twice, interleaved) |
 
 ## Baseline — 2026-12-27, Windows 11, x86_64, PostgreSQL 18.7 (local), release build
@@ -237,3 +238,36 @@ stream lock taken and released per stream).
 The first 3.0.0 round was 5–17% slower on several scenarios. The second matched or beat 2.0.0 on each of them,
 so the spread between rounds is larger than any difference between versions. Reconcile is +1–2%. No regression
 was found that warrants work. The per-stream lock adds two queries per stream per run, not per batch.
+
+## 4.0.0 against 3.0.0 — 2026-12-27, paired, 100k rows
+
+The v3.0.0 bench binary (built from the tag) and the 4.0.0 candidate (`ee85292`), run alternately on the local
+machine (Windows 11, PostgreSQL 18.7, fsync off): two rounds of every scenario, and a third of `full_pg_pg` and
+`cdc`. Seconds, rounds separated by `/`.
+
+| Scenario | 3.0.0 | 4.0.0 |
+|---|---|---|
+| full initial | 1.734 / 1.705 / 1.680 | 2.184 / 1.790 / 1.742 |
+| full unchanged rerun | 1.651 / 1.540 / 1.541 | 1.622 / 1.628 / 1.593 |
+| incremental initial | 1.663 / 1.683 | 1.754 / 1.659 |
+| incremental 1% / none | 0.080 / 0.079 · 0.075 / 0.073 | 0.081 / 0.083 · 0.081 / 0.077 |
+| conflicts overwrite initial / rerun | 1.633 / 1.621 · 1.461 / 1.464 | 1.653 / 1.640 · 1.530 / 1.482 |
+| conflicts detect initial / rerun | 3.113 / 2.937 · 3.339 / 3.144 | 3.062 / 3.089 · 3.250 / 3.125 |
+| cdc snapshot | 2.125 / 1.663 / 1.698 | 1.683 / 1.662 / 1.729 |
+| cdc 1% in one transaction | 0.212 / 0.179 / 0.178 | 0.216 / 0.213 / 0.212 |
+| cdc single-row transactions | 0.339 / 0.331 / 0.292 | 0.268 / 0.379 / 0.265 |
+| cdc no change | 0.124 / 0.124 / 0.061 | 0.078 / 0.125 / 0.064 |
+| reconcile | 0.912 / 0.877 | 0.870 / 0.886 |
+| PG → SQLite | 0.820 / 0.817 | 0.814 / 0.811 |
+| new: cdc under `on_conflict: latest`, snapshot / 1% | — | 2.324 / 2.299 · 0.231 / 0.224 |
+
+- Within the spread between rounds everywhere except **cdc with changes: about +30 ms per run**. The run now has
+  one more batch (2 instead of 1): when the change log is exhausted, a checkpoint-only batch moves the slot to the
+  server's flushed WAL. That is the v4 fix that stops slots retaining WAL of transactions that produced no rows.
+  It is a cost per run, not per row, and it was kept.
+- The first 4.0.0 full copy (2.18 s) was a cold-start outlier; the next two rounds match 3.0.0.
+- `on_conflict: latest` costs about +37% on a snapshot (each segment's rows are locked and their last writer
+  read before applying) and +5–8% on a 1% change batch, compared with plain cdc in the same session. It is
+  opt-in and on by default only for bidirectional pipelines.
+
+Raw output: `syncforge-bench 100000 full_pg_pg,incremental,conflicts,cdc,reconcile,sqlite,latest`.

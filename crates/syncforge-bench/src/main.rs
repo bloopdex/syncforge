@@ -238,6 +238,27 @@ fn main() {
         let mut s = PgSource::new(p.source.clone());
         s.cdc_drop(p.cdc.as_ref().unwrap()).unwrap();
     }
+    if want("latest") {
+        // CDC applied under `on_conflict: latest` (ADR-011): each segment's rows are locked and their last writer read.
+        b.pg.exec("dst", "TRUNCATE orders;");
+        b.pg.exec("src", "CREATE PUBLICATION latest_pub FOR TABLE orders;");
+        let mut s = stream("orders", "orders", None);
+        s.lookback = None;
+        s.on_conflict = OnConflict::Latest;
+        let mut p = pipeline("latest", src.clone(), dst.clone(), Mode::Cdc, 1000, s);
+        p.cdc = Some(CdcConfig::new("latest_pub", "latest_slot"));
+        let (el, st) = b.pg_run(&p);
+        report("cdc_latest_snapshot", n, el, st);
+        let changed = (n / 100).max(1);
+        b.pg.exec(
+            "src",
+            &format!("UPDATE orders SET total = total + 1 WHERE id <= {changed}"),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("cdc_latest_1pct_changed_one_txn", changed, el, st);
+        let mut s = PgSource::new(p.source.clone());
+        s.cdc_drop(p.cdc.as_ref().unwrap()).unwrap();
+    }
     if want("reconcile") {
         let p = pipeline(
             "full",
