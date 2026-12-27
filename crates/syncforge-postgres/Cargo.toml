@@ -1,0 +1,25 @@
+[package]
+name = "syncforge-postgres"
+description = "PostgreSQL source and destination connector for SyncForge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+syncforge-core.workspace = true
+postgres.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+tokio-postgres-rustls.workspace = true
+rustls-native-certs.workspace = true
+
+[dev-dependencies]
+syncforge-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

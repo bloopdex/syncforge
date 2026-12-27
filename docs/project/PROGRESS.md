@@ -21,3 +21,8 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 
 ## Log
 - 2026-12-27: Phase 0 research + probes done (docs/research/phase-0-research.md). Architecture drafted.
+
+## Defects found (each has a regression test)
+| # | Found by | Defect | Fix | Regression test |
+|---|---|---|---|---|
+| D1 | first PG round-trip test | A JSON `null` in a json/jsonb column was written as SQL NULL (`jsonb_populate_record` maps JSON null to SQL NULL) — silent data change | json/jsonb columns travel as JSON text and are cast with `(e->>col)::type` | `syncforge-postgres` `text_keys_page_in_bytewise_order_and_round_trip_every_type` (row 'B') |

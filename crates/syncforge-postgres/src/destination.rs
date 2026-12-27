@@ -1,0 +1,347 @@
+//! PostgreSQL destination: each batch is one transaction holding its data and its checkpoint (invariant I2), so
+//! a batch is applied exactly once. Writes are set-based (`jsonb_populate_recordset`), upserts skip rows that are
+//! already identical (`IS DISTINCT FROM`), and a session advisory lock keeps a second runner out (I7).
+
+use crate::catalog::{self, TableInfo, text_expr};
+use crate::{collated, connect, pg_error, quote_ident, quote_literal, value_from_text};
+use postgres::Client;
+use serde_json::Map;
+use std::collections::HashMap;
+use syncforge_core::config::Endpoint;
+use syncforge_core::connector::{ApplyStats, Capabilities, Destination, Position, StreamBinding};
+use syncforge_core::model::{Change, Key, LogicalType, Op, Record, Value, value_to_json};
+use syncforge_core::{Error, ErrorKind, Result, failpoint, segments};
+
+/// Advisory-lock class for pipeline run locks (arbitrary constant; the second key is the pipeline name's hash).
+const LOCK_CLASS: i32 = 0x5f5f_5346;
+
+const BOOKKEEPING: &str = "CREATE SCHEMA IF NOT EXISTS syncforge;
+    CREATE TABLE IF NOT EXISTS syncforge.checkpoints (
+        pipeline text NOT NULL,
+        scope text NOT NULL,
+        position jsonb NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (pipeline, scope)
+    )";
+
+pub struct PgDestination {
+    ep: Endpoint,
+    client: Option<Client>,
+    locked: Option<String>,
+    tables: HashMap<String, DestTable>,
+}
+
+#[derive(Debug, Clone)]
+struct DestTable {
+    info: TableInfo,
+    /// Destination logical types of the synchronized columns, in binding order.
+    types: Vec<LogicalType>,
+    /// Native type of each synchronized json/jsonb column (None for other columns).
+    json_native: Vec<Option<String>>,
+}
+
+impl PgDestination {
+    pub fn new(ep: Endpoint) -> PgDestination {
+        PgDestination {
+            ep,
+            client: None,
+            locked: None,
+            tables: HashMap::new(),
+        }
+    }
+
+    fn ctx(&self) -> String {
+        format!("destination {}", self.ep.describe())
+    }
+
+    /// Connects on demand. A new connection re-takes the run lock: if another runner took it while we were
+    /// disconnected, this runner stops (`Locked`) instead of writing concurrently.
+    fn client(&mut self) -> Result<&mut Client> {
+        if self.client.as_ref().is_none_or(|c| c.is_closed()) {
+            let mut c = connect(&self.ep, false)?;
+            if let Some(p) = &self.locked {
+                try_lock(&mut c, p, &self.ctx())?;
+            }
+            self.client = Some(c);
+        }
+        Ok(self.client.as_mut().unwrap())
+    }
+
+    fn with_client<T>(&mut self, f: impl FnOnce(&mut Client, &str) -> Result<T>) -> Result<T> {
+        let ctx = self.ctx();
+        let r = f(self.client()?, &ctx);
+        if matches!(&r, Err(e) if e.kind == ErrorKind::Connection) {
+            self.client = None;
+        }
+        r
+    }
+
+    fn table(&self, b: &StreamBinding) -> Result<DestTable> {
+        self.tables
+            .get(b.scope())
+            .cloned()
+            .ok_or_else(|| Error::internal(format!("stream {} used before prepare", b.scope())))
+    }
+}
+
+fn try_lock(c: &mut Client, pipeline: &str, ctx: &str) -> Result<()> {
+    let got: bool = c
+        .query_one(
+            "SELECT pg_try_advisory_lock($1, hashtext($2))",
+            &[&LOCK_CLASS, &pipeline],
+        )
+        .map_err(|e| pg_error(e, ctx))?
+        .get(0);
+    if got {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Locked,
+            format!("{ctx}: another SyncForge run holds pipeline {pipeline}"),
+        )
+        .with_hint("wait for it to finish; the lock is released automatically when that process exits"))
+    }
+}
+
+/// One JSON array element per change. json/jsonb destination columns carry the value's JSON *text* (read back with
+/// `(e->>col)::jsonb`), because `jsonb_populate_record` would turn a JSON `null` into SQL NULL.
+fn payload(b: &StreamBinding, json_cols: &[Option<String>], changes: &[Change], key_only: bool) -> String {
+    let rows: Vec<serde_json::Value> = changes
+        .iter()
+        .map(|c| {
+            let mut m = Map::new();
+            for (i, col) in b.schema.columns.iter().enumerate() {
+                if !key_only || b.schema.key.contains(&i) {
+                    let v = &c.record.values[i];
+                    let j = match (&json_cols[i], v) {
+                        (Some(_), Value::Null) => serde_json::Value::Null,
+                        (Some(_), Value::Json(j)) => serde_json::Value::String(j.to_string()),
+                        (Some(_), other) => serde_json::Value::String(other.to_text().unwrap_or_default()),
+                        (None, other) => value_to_json(other),
+                    };
+                    m.insert(col.name.clone(), j);
+                }
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
+}
+
+impl Destination for PgDestination {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            transactional: true,
+            idempotent: true,
+            exclusive_lock: true,
+        }
+    }
+
+    fn lock(&mut self, pipeline: &str) -> Result<()> {
+        let ctx = self.ctx();
+        let c = self.client()?;
+        try_lock(c, pipeline, &ctx)?;
+        self.locked = Some(pipeline.to_string());
+        Ok(())
+    }
+
+    fn prepare(&mut self, _pipeline: &str, bindings: &[StreamBinding]) -> Result<()> {
+        self.with_client(|c, ctx| c.batch_execute(BOOKKEEPING).map_err(|e| pg_error(e, ctx)))?;
+        for b in bindings {
+            let info = self.with_client(|c, ctx| catalog::describe(c, &b.config.destination, ctx))?;
+            let at = format!("destination table {}", info.qualified);
+            let mut types = Vec::new();
+            let mut json_native = Vec::new();
+            for col in &b.schema.columns {
+                let d = info.column(&col.name).ok_or_else(|| {
+                    Error::schema(format!("{at} has no column {}", col.name))
+                        .with_hint("SyncForge never alters destination tables; add the column, or limit `columns`")
+                })?;
+                if d.generated {
+                    return Err(Error::schema(format!("{at}: column {} is generated", col.name)));
+                }
+                json_native.push((d.column.ty == LogicalType::Json).then(|| d.column.native_type.clone()));
+                types.push(d.column.ty.clone());
+            }
+            let key = b.schema.key_names();
+            if !info.unique_keys.iter().any(|u| u.len() == key.len() && key.iter().all(|k| u.iter().any(|c| c == k))) {
+                return Err(Error::schema(format!(
+                    "{at} has no primary key or unique index on exactly ({})",
+                    key.join(", ")
+                ))
+                .with_hint("SyncForge upserts by key; create a unique index on the key columns"));
+            }
+            for c in &info.columns {
+                let synced = b.schema.index_of(&c.column.name).is_some();
+                if !synced && !c.column.nullable && !c.has_default && !c.generated {
+                    return Err(Error::schema(format!(
+                        "{at}: column {} is NOT NULL without a default and is not synchronized",
+                        c.column.name
+                    )));
+                }
+            }
+            self.tables.insert(b.scope().to_string(), DestTable {
+                    info,
+                    types,
+                    json_native,
+                });
+        }
+        Ok(())
+    }
+
+    fn read_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<Option<Position>> {
+        let row = self.with_client(|c, ctx| {
+            c.query_opt(
+                "SELECT position::text FROM syncforge.checkpoints WHERE pipeline = $1 AND scope = $2",
+                &[&pipeline, &scope],
+            )
+            .map_err(|e| pg_error(e, ctx))
+        });
+        match row {
+            Ok(r) => r.map(|r| Position::parse(r.get::<_, &str>(0))).transpose(),
+            // Before the first prepare the bookkeeping table does not exist: no checkpoint.
+            Err(e) if e.message.contains("42P01") || e.message.contains("3F000") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        pipeline: &str,
+        scope: &str,
+        b: &StreamBinding,
+        changes: &[Change],
+        checkpoint: &Position,
+    ) -> Result<ApplyStats> {
+        let t = self.table(b)?;
+        let tbl = &t.info.qualified;
+        let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let key_cols: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
+        let non_key: Vec<&String> = cols.iter().enumerate().filter(|(i, _)| !b.schema.key.contains(i)).map(|(_, c)| c).collect();
+        let select: Vec<String> = b
+            .schema
+            .columns
+            .iter()
+            .zip(&t.json_native)
+            .map(|(c, j)| match j {
+                Some(native) => format!("(e->>{})::{native}", quote_literal(&c.name)),
+                None => format!("r.{}", quote_ident(&c.name)),
+            })
+            .collect();
+        let upsert_sql = {
+            let conflict = if non_key.is_empty() {
+                "DO NOTHING".to_string()
+            } else {
+                let set: Vec<String> = non_key.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
+                let cur: Vec<String> = non_key.iter().map(|c| format!("{tbl}.{c}")).collect();
+                let new: Vec<String> = non_key.iter().map(|c| format!("EXCLUDED.{c}")).collect();
+                format!(
+                    "DO UPDATE SET {} WHERE ({}) IS DISTINCT FROM ({})",
+                    set.join(", "),
+                    cur.join(", "),
+                    new.join(", ")
+                )
+            };
+            format!(
+                "INSERT INTO {tbl} ({c}) SELECT {sel} FROM jsonb_array_elements($1::text::jsonb) e, \
+                 LATERAL jsonb_populate_record(NULL::{tbl}, e) r ON CONFLICT ({k}) {conflict}",
+                c = cols.join(", "),
+                sel = select.join(", "),
+                k = key_cols.join(", ")
+            )
+        };
+        let delete_sql = {
+            let on: Vec<String> = key_cols.iter().map(|k| format!("t.{k} = r.{k}")).collect();
+            format!(
+                "DELETE FROM {tbl} t USING jsonb_populate_recordset(NULL::{tbl}, $1::text::jsonb) r WHERE {}",
+                on.join(" AND ")
+            )
+        };
+        let pos = checkpoint.to_json_string();
+        self.with_client(|c, ctx| {
+            let mut tx = c.transaction().map_err(|e| pg_error(e, ctx))?;
+            let mut stats = ApplyStats::default();
+            for (op, seg) in segments(changes, &b.schema) {
+                match op {
+                    Op::Upsert => {
+                        stats.upserted += tx.execute(&upsert_sql, &[&payload(b, &t.json_native, seg, false)]).map_err(|e| pg_error(e, ctx))?;
+                    }
+                    Op::Delete => {
+                        stats.deleted += tx.execute(&delete_sql, &[&payload(b, &t.json_native, seg, true)]).map_err(|e| pg_error(e, ctx))?;
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO syncforge.checkpoints (pipeline, scope, position) VALUES ($1, $2, $3::text::jsonb)
+                 ON CONFLICT (pipeline, scope) DO UPDATE SET position = EXCLUDED.position, updated_at = now()",
+                &[&pipeline, &scope, &pos],
+            )
+            .map_err(|e| pg_error(e, ctx))?;
+            failpoint::hit("before_commit")?;
+            tx.commit().map_err(|e| pg_error(e, ctx))?;
+            Ok(stats)
+        })
+    }
+
+    fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()> {
+        let r = self.with_client(|c, ctx| {
+            c.execute(
+                "DELETE FROM syncforge.checkpoints WHERE pipeline = $1 AND scope = $2",
+                &[&pipeline, &scope],
+            )
+            .map_err(|e| pg_error(e, ctx))
+        });
+        match r {
+            Err(e) if e.message.contains("42P01") || e.message.contains("3F000") => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {
+        let t = self.table(b)?;
+        let key_expr = |a: &str| -> String {
+            b.schema
+                .key
+                .iter()
+                .map(|&i| collated(&format!("{a}.{}", quote_ident(&b.schema.columns[i].name)), &b.schema.columns[i].ty))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let select: Vec<String> = b.schema.columns.iter().map(|c| text_expr("t", &c.name)).collect();
+        let mut obj = Map::new();
+        let cond = match after {
+            Some(k) => {
+                for (v, &i) in k.0.iter().zip(&b.schema.key) {
+                    obj.insert(b.schema.columns[i].name.clone(), value_to_json(v));
+                }
+                format!(
+                    "({}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r)",
+                    key_expr("t"),
+                    key_expr("r"),
+                    t.info.qualified
+                )
+            }
+            None => "$1::text IS NOT NULL".to_string(),
+        };
+        let sql = format!(
+            "SELECT {} FROM {} t WHERE {cond} ORDER BY {} LIMIT {limit}",
+            select.join(", "),
+            t.info.qualified,
+            key_expr("t")
+        );
+        let param = serde_json::Value::Object(obj).to_string();
+        let rows = self.with_client(|c, ctx| c.query(&sql, &[&param]).map_err(|e| pg_error(e, ctx)))?;
+        rows.iter()
+            .map(|r| {
+                let values = t
+                    .types
+                    .iter()
+                    .zip(&b.schema.columns)
+                    .enumerate()
+                    .map(|(i, (dty, col))| value_from_text(r.get(i), dty)?.coerce_to(&col.ty))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Record { values })
+            })
+            .collect()
+    }
+}
