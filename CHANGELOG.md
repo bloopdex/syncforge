@@ -6,6 +6,11 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-27
+
+Concurrent streams (ADR-010). Everything else measured for v3 and not built is listed with its numbers in
+docs/benchmarks.md ("Parallel headroom", "Partitioned copy of one table").
+
 ### Added
 - `parallelism: N` (pipeline, default 1): `full` and `incremental` streams are synchronized concurrently by up to N
   workers, each with its own source and destination connections, for PostgreSQL destinations. Every stream is also
@@ -107,6 +112,7 @@ First stable release.
 - `reconcile` reported soft-deleted source rows as missing.
 - Failing to re-take the run lock after a reconnect was final; it is now retried.
 
-[Unreleased]: https://github.com/bloopdex/syncforge/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/bloopdex/syncforge/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/bloopdex/syncforge/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/bloopdex/syncforge/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/bloopdex/syncforge/releases/tag/v1.0.0

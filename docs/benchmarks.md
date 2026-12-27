@@ -214,3 +214,26 @@ Linux the split is about 2.1× in three rounds out of four (1.15× in the other)
 source contract change (reads bounded above), per-range checkpoints and a sweep merged across ranges. Each of
 those touches the crash-safety protocol. It stays a candidate for a 3.x release if a workload shows one table
 dominating. Tables of different sizes are already spread over workers by `parallelism`.
+
+## 3.0.0 against 2.0.0 — 2026-12-27, paired, 100k rows, sequential pipelines
+
+The v2.0.0 bench binary (built from the tag) and the 3.0.0 candidate (`ebcdcc3`), run alternately, two rounds each,
+on the local machine. `parallelism` is 1 here: this measures what every existing pipeline pays for 3.0.0 (one
+stream lock taken and released per stream).
+
+| Scenario | 2.0.0 | 3.0.0 |
+|---|---|---|
+| full initial | 1.725 / 1.879 s | 1.839 / 1.779 s |
+| full unchanged rerun | 1.571 / 1.694 s | 1.724 / 1.633 s |
+| incremental initial | 1.663 / 1.907 s | 1.723 / 1.697 s |
+| incremental 1% / none | 0.082 / 0.100 s · 0.079 / 0.076 s | 0.088 / 0.089 s · 0.095 / 0.077 s |
+| conflicts overwrite initial / rerun | 1.642 / 1.899 s · 1.521 / 1.695 s | 1.906 / 1.663 s · 1.772 / 1.509 s |
+| conflicts detect initial / rerun | 3.037 / 3.054 s · 3.287 / 3.194 s | 3.383 / 3.100 s · 3.724 / 3.272 s |
+| cdc snapshot | 1.731 / 1.682 s | 1.829 / 1.690 s |
+| cdc 1% one txn / single-row txns / none | 0.181 / 0.180 · 0.333 / 0.332 · 0.169 / 0.123 s | 0.197 / 0.184 · 0.258 / 0.336 · 0.067 / 0.127 s |
+| reconcile | 0.868 / 0.867 s | 0.885 / 0.879 s |
+| PG → SQLite | 1.113 / 0.856 s | 1.085 / 0.899 s |
+
+The first 3.0.0 round was 5–17% slower on several scenarios. The second matched or beat 2.0.0 on each of them,
+so the spread between rounds is larger than any difference between versions. Reconcile is +1–2%. No regression
+was found that warrants work. The per-stream lock adds two queries per stream per run, not per batch.

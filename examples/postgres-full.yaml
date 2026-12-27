@@ -16,6 +16,7 @@ pipelines:
       password_env: SHOP_DEST_PASSWORD
     mode: full
     batch_size: 1000
+    parallelism: 2 # both tables at once, each over its own connections (PostgreSQL destinations; default 1)
     streams:
       - source: public.customers
         delete_missing: true
