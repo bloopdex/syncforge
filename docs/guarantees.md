@@ -11,7 +11,8 @@ disagrees with the code, the code is wrong. Please report it.
   not rewritten).
 - This is **not** "exactly-once delivery" in the sense of an external observer seeing every source change exactly
   once. SyncForge v1 copies table *states*, not change streams: intermediate versions of a row that changed twice
-  between two runs are never seen. That is inherent to snapshot and cursor-based sync. CDC is planned for v2.
+  between two runs are never seen. That is inherent to snapshot and cursor-based sync. Mode `cdc` (since v2) applies every committed change
+  in commit order instead.
 
 ## Promises (PostgreSQL source → PostgreSQL or SQLite destination)
 

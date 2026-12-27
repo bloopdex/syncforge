@@ -119,7 +119,7 @@ re-applying.
 | I2 | A checkpoint never advances past a change that has not been durably applied | Checkpoint written in the destination transaction; state store written only after the commit |
 | I3 | A replayed batch has no additional effect | Upsert/delete by key; identical rows not rewritten; crash tests at every protocol step |
 | I4 | Invalid records are never dropped silently | `on_invalid: fail` (default) stops; `dead_letter` records key + reason; both counted in the run |
-| I5 | Conflicts are never resolved silently | One-way pipelines treat the destination as a replica by default (`on_conflict: overwrite`); with `fail` or `dead_letter`, edits to rows SyncForge wrote are detected against stored row hashes (ADR-009). Bidirectional conflicts *(planned, v4)* |
+| I5 | Conflicts are never resolved silently | One-way pipelines treat the destination as a replica by default (`on_conflict: overwrite`); with `fail` or `dead_letter`, edits to rows SyncForge wrote are detected against stored row hashes (ADR-009). With `on_conflict: latest` (and in bidirectional pairs) the later commit wins by an explicit rule that both sides apply alike, deletes win, and every left-out change is counted as `superseded` (ADR-011) |
 | I6 | Credentials never appear in logs, errors, state or history | `Secret` with redacted `Debug`/`Display`; passwords only from env/file; URL passwords refused; PostgreSQL `DETAIL` never copied into messages; leak tests |
 | I7 | Only one runner applies a given pipeline at a time, and only one session writes a given stream | PostgreSQL: session advisory locks for the pipeline and for each stream (`<pipeline>:<scope>`), re-taken on every reconnect; SQLite: OS file lock. A second runner exits with code 4 (pipeline) or fails the stream (stream lock) |
 
@@ -167,4 +167,6 @@ credentials; keys of rejected records go to the dead-letter table, not to logs.
 - Execution history (`syncforge history`), per-stream checkpoints (`syncforge status`), dead letters
   (`syncforge dead-letters`), reconciliation reports.
 - Per-run counters: `records_read`, `upserted`, `deleted`, `dead_lettered`, `batches`, `retries`,
-  `recovered_checkpoints`, plus duration. A metrics endpoint is *(planned, v3)*.
+  `recovered_checkpoints`, `superseded`, plus duration.
+- `syncforge serve` (ADR-012): the token-guarded management API with Prometheus metrics read from the state
+  store ([api](api.md)).
