@@ -2,19 +2,18 @@
 //! rewind window, ordered scans. Source sessions are read-only.
 
 use crate::catalog::{self, TableInfo, is_temporal_or_int, text_expr};
-use crate::{collated, connect, orderable_key, pg_error, quote_ident, value_from_text};
-use postgres::Client;
+use crate::conn::{Conn, TextRow};
+use crate::{collated, orderable_key, quote_ident, quote_literal, value_from_text};
 use serde_json::{Map, json};
 use std::collections::HashMap;
 use syncforge_core::config::{Endpoint, Mode, StreamConfig};
 use syncforge_core::connector::{Position, ReadBatch, Source, StreamBinding};
 use syncforge_core::engine::key_from_position;
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Schema, value_from_json, value_to_json};
-use syncforge_core::{Error, ErrorKind, Result};
+use syncforge_core::{Error, Result};
 
 pub struct PgSource {
-    ep: Endpoint,
-    client: Option<Client>,
+    conn: Conn,
     tables: HashMap<String, SourceTable>,
 }
 
@@ -29,27 +28,9 @@ struct SourceTable {
 impl PgSource {
     pub fn new(ep: Endpoint) -> PgSource {
         PgSource {
-            ep,
-            client: None,
+            conn: Conn::new(ep, true, "source"),
             tables: HashMap::new(),
         }
-    }
-
-    fn client(&mut self) -> Result<&mut Client> {
-        if self.client.as_ref().is_none_or(|c| c.is_closed()) {
-            self.client = Some(connect(&self.ep, true)?);
-        }
-        Ok(self.client.as_mut().unwrap())
-    }
-
-    /// Runs `f` on the connection; a connection-class failure drops it so the next attempt reconnects.
-    fn with_client<T>(&mut self, f: impl FnOnce(&mut Client, &str) -> Result<T>) -> Result<T> {
-        let ctx = format!("source {}", self.ep.describe());
-        let r = f(self.client()?, &ctx);
-        if matches!(&r, Err(e) if e.kind == ErrorKind::Connection) {
-            self.client = None;
-        }
-        r
     }
 
     fn table(&self, b: &StreamBinding) -> Result<SourceTable> {
@@ -87,7 +68,7 @@ impl PgSource {
         }
     }
 
-    fn records(b: &StreamBinding, rows: &[postgres::Row]) -> Result<Vec<Record>> {
+    fn records(b: &StreamBinding, rows: &[TextRow]) -> Result<Vec<Record>> {
         rows.iter()
             .map(|r| {
                 let values = b
@@ -95,7 +76,7 @@ impl PgSource {
                     .columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| value_from_text(r.get(i), &c.ty))
+                    .map(|(i, c)| value_from_text(r[i].clone(), &c.ty))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Record { values })
             })
@@ -103,30 +84,29 @@ impl PgSource {
     }
 
     /// Rows with key > `after`, in canonical key order.
-    fn key_page(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<postgres::Row>> {
+    fn key_page(&mut self, ident: &str, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<TextRow>> {
         let t = self.table(b)?;
         let keys = Self::key_exprs(b, "t").join(", ");
         let mut sql = format!("SELECT {} FROM {} t", Self::select_list(b, &t), t.info.qualified);
-        let mut obj = Map::new();
         if let Some(k) = after {
+            let mut obj = Map::new();
             Self::key_object(b, k, &mut obj);
             sql.push_str(&format!(
-                " WHERE ({keys}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r)",
+                " WHERE ({keys}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, {}::jsonb) r)",
                 Self::key_exprs(b, "r").join(", "),
-                t.info.qualified
+                t.info.qualified,
+                quote_literal(&serde_json::Value::Object(obj).to_string())
             ));
-        } else {
-            sql.push_str(" WHERE $1::text IS NOT NULL");
         }
-        sql.push_str(&format!(" ORDER BY {keys} LIMIT {limit}"));
-        let param = serde_json::Value::Object(obj).to_string();
-        self.with_client(|c, ctx| c.query(&sql, &[&param]).map_err(|e| pg_error(e, ctx)))
+        sql.push_str(&format!(" ORDER BY {keys}"));
+        let from = after.map(|k| k.to_json()).unwrap_or_default().to_string();
+        self.conn.fetch(&format!("{ident}:{}", b.scope()), &from, &sql, limit)
     }
 }
 
 impl Source for PgSource {
     fn discover(&mut self, sc: &StreamConfig, mode: Mode) -> Result<Schema> {
-        let info = self.with_client(|c, ctx| catalog::describe(c, &sc.source, ctx))?;
+        let info = self.conn.with(|c, ctx| catalog::describe(c, &sc.source, ctx))?;
         let at = format!("stream {}", sc.source);
         let wanted: Vec<String> = match &sc.columns {
             Some(cols) => cols.clone(),
@@ -240,7 +220,7 @@ impl Source for PgSource {
         let rows = match mode {
             Mode::Full => {
                 let after = key_from_position(b, from.get("after"))?;
-                self.key_page(b, after.as_ref(), limit)?
+                self.key_page("copy", b, after.as_ref(), limit)?
             }
             Mode::Incremental => {
                 let cur = t
@@ -248,21 +228,24 @@ impl Source for PgSource {
                     .clone()
                     .ok_or_else(|| Error::internal("incremental stream without cursor"))?;
                 let cexpr = |a: &str| format!("{a}.{}", quote_ident(&cur.name));
-                let keys = Self::key_exprs(b, "t");
                 let mut order = vec![cexpr("t")];
-                order.extend(keys.iter().cloned());
+                order.extend(Self::key_exprs(b, "t"));
                 let order = order.join(", ");
-                let mut obj = Map::new();
                 let mut cond = format!("{} IS NOT NULL", cexpr("t"));
                 if let Some(cv) = from.get("cursor") {
+                    let mut obj = Map::new();
                     obj.insert(cur.name.clone(), cv.clone());
+                    let key = key_from_position(b, from.get("key"))?;
+                    if let Some(k) = &key {
+                        Self::key_object(b, k, &mut obj);
+                    }
                     let rq = format!(
-                        "FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r",
-                        t.info.qualified
+                        "FROM jsonb_populate_record(NULL::{}, {}::jsonb) r",
+                        t.info.qualified,
+                        quote_literal(&serde_json::Value::Object(obj).to_string())
                     );
-                    match key_from_position(b, from.get("key"))? {
-                        Some(k) => {
-                            Self::key_object(b, &k, &mut obj);
+                    match key {
+                        Some(_) => {
                             let mut r = vec![cexpr("r")];
                             r.extend(Self::key_exprs(b, "r"));
                             cond.push_str(&format!(" AND ({order}) > (SELECT {} {rq})", r.join(", ")));
@@ -277,23 +260,25 @@ impl Source for PgSource {
                             cond.push_str(&format!(" AND {} >= (SELECT {} - {back} {rq})", cexpr("t"), cexpr("r")));
                         }
                     }
-                } else {
-                    cond.push_str(" AND $1::text IS NOT NULL");
                 }
                 let sql = format!(
-                    "SELECT {} FROM {} t WHERE {cond} ORDER BY {order} LIMIT {limit}",
+                    "SELECT {} FROM {} t WHERE {cond} ORDER BY {order}",
                     Self::select_list(b, &t),
                     t.info.qualified
                 );
-                let param = serde_json::Value::Object(obj).to_string();
-                self.with_client(|c, ctx| c.query(&sql, &[&param]).map_err(|e| pg_error(e, ctx)))?
+                self.conn.fetch(
+                    &format!("incremental:{}", b.scope()),
+                    &from.to_json_string(),
+                    &sql,
+                    limit,
+                )?
             }
         };
         let records = Self::records(b, &rows)?;
         let exhausted = rows.len() < limit;
         let mut changes = Vec::with_capacity(records.len());
         for (row, record) in rows.iter().zip(records) {
-            let deleted = t.soft_delete.is_some() && row.get::<_, bool>(row.len() - 1);
+            let deleted = t.soft_delete.is_some() && row.last().cloned().flatten().as_deref() == Some("t");
             changes.push(Change {
                 stream: b.index,
                 op: if deleted { Op::Delete } else { Op::Upsert },
@@ -305,13 +290,17 @@ impl Source for PgSource {
             (Some(last), Mode::Full) => Position(json!({"after": last.record.key(&b.schema).to_json()})),
             (Some(last), Mode::Incremental) => {
                 let cur = t.cursor.as_ref().unwrap();
-                let text: Option<String> = rows.last().unwrap().get(ncols);
+                let text = rows.last().unwrap()[ncols].clone();
                 let cv = value_from_text(text, &cur.ty)?;
                 // Round-trip check: the stored cursor must decode to the same value.
                 value_from_json(&value_to_json(&cv), &cur.ty)?;
                 Position(json!({"cursor": value_to_json(&cv), "key": last.record.key(&b.schema).to_json()}))
             }
         };
+        self.conn.stopped_at(match mode {
+            Mode::Full => next.get("after").cloned().unwrap_or_default().to_string(),
+            Mode::Incremental => next.to_json_string(),
+        });
         Ok(ReadBatch {
             changes,
             next,
@@ -320,7 +309,11 @@ impl Source for PgSource {
     }
 
     fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {
-        let rows = self.key_page(b, after, limit)?;
-        Self::records(b, &rows)
+        let rows = self.key_page("scan", b, after, limit)?;
+        let records = Self::records(b, &rows)?;
+        if let Some(last) = records.last() {
+            self.conn.stopped_at(last.key(&b.schema).to_json().to_string());
+        }
+        Ok(records)
     }
 }

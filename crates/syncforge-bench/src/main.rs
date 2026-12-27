@@ -1,0 +1,250 @@
+//! Reproducible benchmarks (docs/benchmarks.md). Starts a throwaway PostgreSQL cluster (SYNCFORGE_PG_BIN), seeds
+//! synthetic data, runs the engine in-process and prints one JSON object per scenario.
+//!
+//! Usage: `cargo run --release -p syncforge-bench -- [rows] [scenario,...]`
+
+use serde_json::json;
+use std::time::{Duration, Instant};
+use syncforge_core::config::{Endpoint, Mode, OnInvalid, PipelineConfig, RetryPolicy, StreamConfig, TlsMode};
+use syncforge_core::connector::{Destination, Source, StreamBinding};
+use syncforge_core::engine::{Engine, RunOptions};
+use syncforge_core::log::{Format, Level, Logger};
+use syncforge_core::reconcile::{OrderedScan, compare};
+use syncforge_postgres::{PgDestination, PgSource};
+use syncforge_state::SqliteState;
+use syncforge_testkit::PgCluster;
+
+fn pg_ep(url: String) -> Endpoint {
+    Endpoint {
+        kind: "postgres".into(),
+        url: Some(url),
+        path: None,
+        password: None,
+        tls: TlsMode::Disable,
+        ca_file: None,
+        connect_timeout: Duration::from_secs(10),
+        statement_timeout: Duration::from_secs(3600),
+    }
+}
+
+fn stream(src: &str, dst: &str, cursor: Option<&str>) -> StreamConfig {
+    StreamConfig {
+        source: src.into(),
+        destination: dst.into(),
+        key: None,
+        columns: None,
+        cursor: cursor.map(String::from),
+        lookback: Some(Duration::ZERO),
+        delete_missing: false,
+        soft_delete_column: None,
+    }
+}
+
+fn pipeline(name: &str, src: Endpoint, dst: Endpoint, mode: Mode, batch: usize, s: StreamConfig) -> PipelineConfig {
+    PipelineConfig {
+        name: name.into(),
+        source: src,
+        destination: dst,
+        mode,
+        batch_size: batch,
+        on_invalid: OnInvalid::Fail,
+        retry: RetryPolicy::default(),
+        streams: vec![s],
+    }
+}
+
+struct Bench {
+    pg: PgCluster,
+    dir: tempfile::TempDir,
+    log: Logger,
+}
+
+impl Bench {
+    fn run(&self, p: &PipelineConfig, dst: &mut dyn Destination) -> (Duration, serde_json::Value) {
+        let mut src = PgSource::new(p.source.clone());
+        let mut state = SqliteState::open(&self.dir.path().join("state.db")).unwrap();
+        let t = Instant::now();
+        let r = Engine {
+            pipeline: p,
+            source: &mut src,
+            destination: dst,
+            state: &mut state,
+            log: self.log.clone(),
+        }
+        .run(RunOptions::default())
+        .unwrap();
+        let el = t.elapsed();
+        assert!(r.error.is_none(), "benchmark run failed: {:?}", r.error);
+        (el, serde_json::to_value(&r.stats).unwrap())
+    }
+
+    fn pg_run(&self, p: &PipelineConfig) -> (Duration, serde_json::Value) {
+        let mut d = PgDestination::new(p.destination.clone());
+        self.run(p, &mut d)
+    }
+}
+
+fn report(scenario: &str, rows: u64, el: Duration, extra: serde_json::Value) {
+    let secs = el.as_secs_f64();
+    println!(
+        "{}",
+        json!({"scenario": scenario, "rows": rows, "seconds": (secs * 1000.0).round() / 1000.0,
+               "rows_per_sec": if secs > 0.0 { (rows as f64 / secs).round() } else { 0.0 }, "detail": extra})
+    );
+}
+
+const DDL: &str =
+    "CREATE TABLE IF NOT EXISTS orders (id bigint PRIMARY KEY, customer text NOT NULL, total numeric(12,2),
+    status text, meta jsonb, updated_at timestamptz NOT NULL);
+    CREATE INDEX IF NOT EXISTS orders_updated ON orders (updated_at, id);
+    CREATE TABLE IF NOT EXISTS accounts (email text PRIMARY KEY, name text, balance numeric(14,2));";
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let n: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(100_000);
+    let only: Option<Vec<String>> = args.get(2).map(|s| s.split(',').map(String::from).collect());
+    let want = |s: &str| only.as_ref().is_none_or(|o| o.iter().any(|x| x == s));
+    let pg = PgCluster::start().expect("benchmarks need PostgreSQL: set SYNCFORGE_PG_BIN");
+    pg.create_database("src");
+    pg.create_database("dst");
+    pg.exec("src", DDL);
+    pg.exec("dst", DDL);
+    let seed = Instant::now();
+    pg.exec(
+        "src",
+        &format!(
+            "INSERT INTO orders SELECT g, 'customer ' || (g % 997), (g * 1.37)::numeric(12,2),
+               CASE WHEN g % 3 = 0 THEN 'paid' ELSE 'open' END, jsonb_build_object('g', g, 'tags', jsonb_build_array('a', 'b')),
+               timestamptz '2026-01-01Z' + make_interval(secs => g) FROM generate_series(1, {n}) g;
+             INSERT INTO accounts SELECT 'user' || g || '@example.com', 'Name ' || g, g * 0.5 FROM generate_series(1, {n}) g;
+             ANALYZE;"
+        ),
+    );
+    eprintln!("seeded {n} rows x 2 tables in {:?}", seed.elapsed());
+    let b = Bench {
+        pg,
+        dir: tempfile::tempdir().unwrap(),
+        log: Logger::new(Format::Text, Level::Warn),
+    };
+    let src = pg_ep(b.pg.url("src"));
+    let dst = pg_ep(b.pg.url("dst"));
+    println!(
+        "{}",
+        json!({"environment": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "postgres": b.pg.scalar_text("postgres", "SELECT version()"), "rows": n,
+            "note": "source and destination databases share one local cluster (fsync=off); see docs/benchmarks.md"}})
+    );
+
+    if want("full_pg_pg") {
+        let p = pipeline(
+            "full",
+            src.clone(),
+            dst.clone(),
+            Mode::Full,
+            1000,
+            stream("orders", "orders", None),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("full_pg_pg_initial", n, el, st);
+        let (el, st) = b.pg_run(&p);
+        report("full_pg_pg_unchanged_rerun", n, el, st);
+    }
+    if want("batch_sizes") {
+        for bs in [100, 1000, 5000] {
+            b.pg.exec("dst", "TRUNCATE orders; DELETE FROM syncforge.checkpoints;");
+            let p = pipeline(
+                &format!("bs{bs}"),
+                src.clone(),
+                dst.clone(),
+                Mode::Full,
+                bs,
+                stream("orders", "orders", None),
+            );
+            let (el, st) = b.pg_run(&p);
+            report(&format!("full_pg_pg_batch_{bs}"), n, el, st);
+        }
+    }
+    if want("text_keys") {
+        let p = pipeline(
+            "text",
+            src.clone(),
+            dst.clone(),
+            Mode::Full,
+            1000,
+            stream("accounts", "accounts", None),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("full_pg_pg_text_key", n, el, st);
+    }
+    if want("incremental") {
+        b.pg.exec("dst", "TRUNCATE orders;");
+        let p = pipeline(
+            "incr",
+            src.clone(),
+            dst.clone(),
+            Mode::Incremental,
+            1000,
+            stream("orders", "orders", Some("updated_at")),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("incremental_initial", n, el, st);
+        let changed = (n / 100).max(1);
+        b.pg.exec(
+            "src",
+            &format!("UPDATE orders SET total = total + 1, updated_at = now() WHERE id <= {changed}"),
+        );
+        let (el, st) = b.pg_run(&p);
+        report("incremental_1pct_changed", changed, el, st);
+        let (el, st) = b.pg_run(&p);
+        report("incremental_no_change", 0, el, st);
+    }
+    if want("reconcile") {
+        let p = pipeline(
+            "full",
+            src.clone(),
+            dst.clone(),
+            Mode::Full,
+            1000,
+            stream("orders", "orders", None),
+        );
+        let mut s = PgSource::new(src.clone());
+        let mut d = PgDestination::new(dst.clone());
+        let schema = s.discover(&p.streams[0], Mode::Full).unwrap();
+        let bind = StreamBinding {
+            index: 0,
+            config: p.streams[0].clone(),
+            schema,
+        };
+        d.prepare("full", std::slice::from_ref(&bind)).unwrap();
+        let t = Instant::now();
+        let mut ss = OrderedScan::new("source", &bind, 5000, None, |a, k| s.scan(&bind, a, k));
+        let mut ds = OrderedScan::new("destination", &bind, 5000, None, |a, k| d.scan(&bind, a, k));
+        let rep = compare(&mut ss, &mut ds, &bind, |_, _| Ok(())).unwrap();
+        report("reconcile_pg_pg", n, t.elapsed(), serde_json::to_value(&rep).unwrap());
+    }
+    if want("sqlite") {
+        let path = b.dir.path().join("dst.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total TEXT, status TEXT,
+                 meta TEXT, updated_at TEXT NOT NULL)",
+            )
+            .unwrap();
+        let mut sq = pg_ep(String::new());
+        sq.kind = "sqlite".into();
+        sq.url = None;
+        sq.path = Some(path);
+        let p = pipeline(
+            "sqlite",
+            src.clone(),
+            sq.clone(),
+            Mode::Full,
+            1000,
+            stream("orders", "orders", None),
+        );
+        let mut d = syncforge_sqlite::SqliteDestination::new(&sq).unwrap();
+        let (el, st) = b.run(&p, &mut d);
+        report("full_pg_sqlite", n, el, st);
+    }
+}

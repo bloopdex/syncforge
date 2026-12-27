@@ -21,6 +21,8 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 
 ## Log
 - 2026-12-27: Phase 0 research + probes done (docs/research/phase-0-research.md). Architecture drafted.
+- 2026-12-27: Engine, state store, PG source/destination, SQLite destination, CLI, 16-test E2E failure suite (commits 45ee257, e42683f).
+- 2026-12-27: Benchmark harness (`syncforge-bench`) and baseline. Finding P1 (quadratic text-key paging) fixed with server-side cursors: 1M text-key copy 95.1 s → 14.7 s, reconcile ~6% slower (docs/benchmarks.md).
 
 ## Defects found (each has a regression test)
 | # | Found by | Defect | Fix | Regression test |

@@ -3,6 +3,7 @@
 //! already identical (`IS DISTINCT FROM`), and a session advisory lock keeps a second runner out (I7).
 
 use crate::catalog::{self, TableInfo, text_expr};
+use crate::conn::Conn;
 use crate::{collated, connect, pg_error, quote_ident, quote_literal, value_from_text};
 use postgres::Client;
 use serde_json::Map;
@@ -27,6 +28,7 @@ const BOOKKEEPING: &str = "CREATE SCHEMA IF NOT EXISTS syncforge;
 pub struct PgDestination {
     ep: Endpoint,
     client: Option<Client>,
+    scan_conn: Conn,
     locked: Option<String>,
     tables: HashMap<String, DestTable>,
 }
@@ -43,6 +45,7 @@ struct DestTable {
 impl PgDestination {
     pub fn new(ep: Endpoint) -> PgDestination {
         PgDestination {
+            scan_conn: Conn::new(ep.clone(), true, "destination"),
             ep,
             client: None,
             locked: None,
@@ -329,40 +332,42 @@ impl Destination for PgDestination {
                 .join(", ")
         };
         let select: Vec<String> = b.schema.columns.iter().map(|c| text_expr("t", &c.name)).collect();
-        let mut obj = Map::new();
-        let cond = match after {
-            Some(k) => {
-                for (v, &i) in k.0.iter().zip(&b.schema.key) {
-                    obj.insert(b.schema.columns[i].name.clone(), value_to_json(v));
-                }
-                format!(
-                    "({}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r)",
-                    key_expr("t"),
-                    key_expr("r"),
-                    t.info.qualified
-                )
+        let mut sql = format!("SELECT {} FROM {} t", select.join(", "), t.info.qualified);
+        if let Some(k) = after {
+            let mut obj = Map::new();
+            for (v, &i) in k.0.iter().zip(&b.schema.key) {
+                obj.insert(b.schema.columns[i].name.clone(), value_to_json(v));
             }
-            None => "$1::text IS NOT NULL".to_string(),
-        };
-        let sql = format!(
-            "SELECT {} FROM {} t WHERE {cond} ORDER BY {} LIMIT {limit}",
-            select.join(", "),
-            t.info.qualified,
-            key_expr("t")
-        );
-        let param = serde_json::Value::Object(obj).to_string();
-        let rows = self.with_client(|c, ctx| c.query(&sql, &[&param]).map_err(|e| pg_error(e, ctx)))?;
-        rows.iter()
+            sql.push_str(&format!(
+                " WHERE ({}) > (SELECT {} FROM jsonb_populate_record(NULL::{}, {}::jsonb) r)",
+                key_expr("t"),
+                key_expr("r"),
+                t.info.qualified,
+                quote_literal(&serde_json::Value::Object(obj).to_string())
+            ));
+        }
+        sql.push_str(&format!(" ORDER BY {}", key_expr("t")));
+        let from = after.map(|k| k.to_json()).unwrap_or_default().to_string();
+        // A separate read-only session: a portal's transaction cannot share a session with apply transactions.
+        let rows = self
+            .scan_conn
+            .fetch(&format!("scan:{}", b.scope()), &from, &sql, limit)?;
+        let records = rows
+            .into_iter()
             .map(|r| {
                 let values = t
                     .types
                     .iter()
                     .zip(&b.schema.columns)
-                    .enumerate()
-                    .map(|(i, (dty, col))| value_from_text(r.get(i), dty)?.coerce_to(&col.ty))
+                    .zip(r)
+                    .map(|((dty, col), v)| value_from_text(v, dty)?.coerce_to(&col.ty))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Record { values })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(last) = records.last() {
+            self.scan_conn.stopped_at(last.key(&b.schema).to_json().to_string());
+        }
+        Ok(records)
     }
 }

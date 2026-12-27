@@ -6,6 +6,7 @@
 //! SQL is ever built from values, and every conversion happens in the server's own input functions.
 
 mod catalog;
+mod conn;
 mod destination;
 mod source;
 mod tls;
@@ -22,7 +23,8 @@ use syncforge_core::{Error, ErrorKind, Result};
 
 /// Settings that fix the text forms SyncForge reads and writes.
 const SESSION: &str = "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET IntervalStyle = 'postgres'; \
-                       SET extra_float_digits = 3; SET bytea_output = 'hex'";
+                       SET extra_float_digits = 3; SET bytea_output = 'hex'; \
+                       SET standard_conforming_strings = on";
 
 pub(crate) fn connect(ep: &Endpoint, read_only: bool) -> Result<Client> {
     let url = ep

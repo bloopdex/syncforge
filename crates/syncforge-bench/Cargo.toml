@@ -1,0 +1,23 @@
+[package]
+name = "syncforge-bench"
+description = "Reproducible SyncForge benchmarks (docs/benchmarks.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+syncforge-core.workspace = true
+syncforge-state.workspace = true
+syncforge-postgres.workspace = true
+syncforge-sqlite.workspace = true
+syncforge-testkit.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

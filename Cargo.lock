@@ -1244,6 +1244,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "syncforge-bench"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "syncforge-core",
+ "syncforge-postgres",
+ "syncforge-sqlite",
+ "syncforge-state",
+ "syncforge-testkit",
+ "tempfile",
+]
+
+[[package]]
 name = "syncforge-cli"
 version = "0.1.0"
 dependencies = [
