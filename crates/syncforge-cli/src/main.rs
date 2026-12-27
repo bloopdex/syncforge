@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use syncforge_core::config::{self, Config, Endpoint, PipelineConfig};
-use syncforge_core::connector::{Destination, Source, StreamBinding};
+use syncforge_core::connector::{Destination, Finding, Health, Source, StreamBinding};
 use syncforge_core::engine::{Engine, RunOptions, RunReport, retry};
 use syncforge_core::log::{Format, Level, Logger};
 use syncforge_core::reconcile::{OrderedScan, StreamReport, compare};
-use syncforge_core::state::RunStatus;
+use syncforge_core::state::{RunStatus, StateStore};
 use syncforge_core::{Error, ErrorKind, Result};
 use syncforge_state::SqliteState;
 
@@ -107,6 +107,13 @@ enum Command {
     /// run then needs --resync (a new snapshot).
     DropSlot {
         /// Pipeline name; may be omitted when the file defines only one.
+        #[arg(short, long)]
+        pipeline: Option<String>,
+    },
+    /// Check a pipeline end to end without synchronizing: connections, tables, privileges, checkpoints and source
+    /// health (replication slot lag, cursor indexes). May create SyncForge's bookkeeping tables, never yours.
+    Doctor {
+        /// Pipeline name; omit to check every pipeline.
         #[arg(short, long)]
         pipeline: Option<String>,
     },
@@ -365,7 +372,140 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
             });
             Ok(ExitCode::SUCCESS)
         }
+        Command::Doctor { pipeline } => {
+            let pipelines: Vec<&PipelineConfig> = match pipeline {
+                Some(name) => vec![cfg.pipeline(name)?],
+                None => cfg.pipelines.iter().collect(),
+            };
+            let reports: Vec<_> = pipelines.iter().map(|p| (p.name.clone(), doctor(&cfg, p))).collect();
+            let worst = reports
+                .iter()
+                .flat_map(|(_, f)| f.iter().map(|f| f.health))
+                .max()
+                .unwrap_or(Health::Ok);
+            let v = json!(
+                reports
+                    .iter()
+                    .map(|(p, f)| json!({"pipeline": p, "findings": f}))
+                    .collect::<Vec<_>>()
+            );
+            print(cli, &v, || {
+                let mut s = String::new();
+                for (p, findings) in &reports {
+                    s.push_str(&format!("{p}\n"));
+                    for f in findings {
+                        let mark = match f.health {
+                            Health::Ok => "ok  ",
+                            Health::Warn => "WARN",
+                            Health::Fail => "FAIL",
+                        };
+                        s.push_str(&format!("  {mark} {}: {}\n", f.check, f.detail));
+                    }
+                }
+                s
+            });
+            Ok(if worst == Health::Fail {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
     }
+}
+
+/// Every check of one pipeline. Failures are findings, not errors, so one report shows them all.
+fn doctor(cfg: &Config, p: &PipelineConfig) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut state = match SqliteState::open(&cfg.state) {
+        Ok(s) => {
+            out.push(Finding::new("state store", Health::Ok, cfg.state.display().to_string()));
+            Some(s)
+        }
+        Err(e) => {
+            out.push(Finding::from_error("state store", &e));
+            None
+        }
+    };
+    let mut source = match make_source(&p.source) {
+        Ok(s) => s,
+        Err(e) => return [out, vec![Finding::from_error("source", &e)]].concat(),
+    };
+    let mut bindings = Vec::new();
+    for (index, sc) in p.streams.iter().enumerate() {
+        let check = format!("source table {}", sc.source);
+        match source.discover(sc, p.mode) {
+            Ok(schema) => {
+                out.push(Finding::new(
+                    check,
+                    Health::Ok,
+                    format!(
+                        "{} column(s), key ({})",
+                        schema.columns.len(),
+                        schema.key_names().join(", ")
+                    ),
+                ));
+                bindings.push(StreamBinding {
+                    index,
+                    config: sc.clone(),
+                    schema,
+                });
+            }
+            Err(e) => out.push(Finding::from_error(check, &e)),
+        }
+    }
+    if bindings.len() < p.streams.len() {
+        return out;
+    }
+    match source.diagnose(p.mode, p.cdc.as_ref(), &bindings) {
+        Ok(f) => out.extend(f),
+        Err(e) => out.push(Finding::from_error("source diagnostics", &e)),
+    }
+    let mut destination = match make_destination(&p.destination) {
+        Ok(d) => d,
+        Err(e) => return [out, vec![Finding::from_error("destination", &e)]].concat(),
+    };
+    match destination.lock(&p.name) {
+        Ok(()) => out.push(Finding::new("run lock", Health::Ok, "free")),
+        Err(e) if e.kind == ErrorKind::Locked => {
+            out.push(Finding::new("run lock", Health::Warn, "held: a run is in progress"))
+        }
+        Err(e) => return [out, vec![Finding::from_error("destination", &e)]].concat(),
+    }
+    let prepared =
+        syncforge_core::transform::outputs(p, &bindings).and_then(|(_, dest)| destination.prepare(&p.name, &dest));
+    match prepared {
+        Ok(()) => out.push(Finding::new(
+            "destination tables",
+            Health::Ok,
+            "compatible with every stream",
+        )),
+        Err(e) => return [out, vec![Finding::from_error("destination tables", &e)]].concat(),
+    }
+    let scopes: Vec<String> = match p.mode {
+        config::Mode::Cdc => vec![syncforge_core::engine::CDC_SCOPE.to_string()],
+        _ => bindings.iter().map(|b| b.scope().to_string()).collect(),
+    };
+    for scope in scopes {
+        let check = format!("checkpoint {scope}");
+        let dest = destination.read_checkpoint(&p.name, &scope);
+        let saved = state.as_mut().map(|s| s.checkpoint(&p.name, &scope));
+        out.push(match (dest, saved) {
+            (Err(e), _) | (_, Some(Err(e))) => Finding::from_error(check, &e),
+            (Ok(None), Some(Ok(Some(_)))) => Finding::new(
+                check,
+                Health::Fail,
+                "the destination lost its checkpoint (reset or replaced): the next run refuses until --resync",
+            ),
+            (Ok(None), _) => Finding::new(check, Health::Ok, "none yet: the next run starts from the beginning"),
+            (Ok(Some(d)), Some(Ok(Some(s)))) if d != s => Finding::new(
+                check,
+                Health::Ok,
+                "the state store is behind the destination; the next run repairs it",
+            ),
+            (Ok(Some(_)), _) => Finding::new(check, Health::Ok, "present"),
+        });
+    }
+    out
 }
 
 fn run_pipeline(cfg: &Config, p: &PipelineConfig, resync: bool, log: &Logger) -> Result<RunReport> {

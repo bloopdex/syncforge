@@ -7,7 +7,7 @@ use crate::{collated, orderable_key, pg_error, quote_ident, quote_literal, value
 use serde_json::{Map, json};
 use std::collections::HashMap;
 use syncforge_core::config::{CdcConfig, Endpoint, Mode, StreamConfig};
-use syncforge_core::connector::{Position, ReadBatch, Source, StreamBinding};
+use syncforge_core::connector::{Finding, Position, ReadBatch, Source, StreamBinding};
 use syncforge_core::engine::{key_from_position, malformed_checkpoint};
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Schema, value_from_json, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result};
@@ -380,6 +380,10 @@ impl Source for PgSource {
 
     fn cdc_drop(&mut self, cdc: &CdcConfig) -> Result<bool> {
         self.drop_cdc(cdc)
+    }
+
+    fn diagnose(&mut self, mode: Mode, cdc: Option<&CdcConfig>, bindings: &[StreamBinding]) -> Result<Vec<Finding>> {
+        self.diagnose_source(mode, cdc, bindings)
     }
 
     fn scan(&mut self, b: &StreamBinding, after: Option<&Key>, limit: usize) -> Result<Vec<Record>> {

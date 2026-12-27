@@ -79,6 +79,7 @@ Other behavior with dedicated tests:
 - Enum and `char` keys: `enum_and_char_keys_page_and_scan`.
 - Boolean soft deletes: `boolean_soft_delete_flag_deletes_only_true_rows`.
 - Transforms (filter, mask, rename) in every mode, with reconcile and a changed transform: `transforms_filter_mask_and_rename_in_every_mode`.
+- Diagnostics (`doctor`): cursor index warning, CDC settings, slot and publication health, lost destination checkpoint: `doctor_reports_source_destination_and_checkpoint_health`.
 
 ## Tested environments
 

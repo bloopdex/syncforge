@@ -82,12 +82,32 @@ For a `mode: cdc` pipeline: drops its replication slot on the source, so the sou
 Use it when you retire the pipeline or pause it for long. The next run then refuses until `--resync`, which takes a
 new snapshot. Prints whether a slot was dropped; dropping a slot that does not exist is not an error.
 
+### `doctor`
+
+```
+syncforge doctor [-p PIPELINE]
+```
+
+Checks a pipeline end to end without synchronizing anything, and prints one line per check (`ok`, `WARN`,
+`FAIL`):
+- the state store;
+- each source table (key, columns, replica identity for `cdc`);
+- for `incremental`, whether an index starts with the cursor column;
+- for `cdc`: `wal_level`, the `REPLICATION` privilege, the publication, and the slot (exists, WAL retained,
+  `wal_status`);
+- the run lock (held means a run is in progress);
+- destination table compatibility;
+- each checkpoint, compared with the state store.
+
+It exits 1 if any check fails, and 0 otherwise, including with warnings. Like a run, it may create SyncForge's
+bookkeeping tables in the destination, never yours. The slot lag warning starts at 1 GiB of retained WAL.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success (`reconcile`: source and destination are equal) |
-| 1 | A run or command failed (connection, authentication, schema, invalid record, state…). See stderr |
+| 1 | A run or command failed (connection, authentication, schema, invalid record, conflict, state…), or `doctor` found a failing check. See stderr |
 | 2 | The configuration is invalid |
 | 3 | `reconcile` found differences |
 | 4 | Another runner holds the pipeline's lock |

@@ -1077,3 +1077,64 @@ pipelines:
     env.assert_equal("orders");
     ok(&syncforge(&c, &["reconcile"], None));
 }
+
+/// `doctor` reports problems as findings, all at once, and fails only on what would break a run.
+#[test]
+fn doctor_reports_source_destination_and_checkpoint_health() {
+    let Some(env) = Env::new() else { return };
+    seed_cdc(&env, 20);
+    let findings = |o: &Output| -> Vec<(String, String)> {
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        v[0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["check"].as_str().unwrap().to_string(),
+                    f["health"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let has = |f: &[(String, String)], check: &str, health: &str| {
+        assert!(
+            f.iter().any(|(c, h)| c.contains(check) && h == health),
+            "{check}={health} in {f:?}"
+        );
+    };
+    // Incremental without an index on the cursor: a warning, not a failure.
+    let c = env.config(&incr_cfg(0));
+    let o = syncforge(&c, &["--json", "doctor"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    has(&findings(&o), "cursor index", "warn");
+    has(&findings(&o), "destination tables", "ok");
+    // CDC before the first run: the slot does not exist yet.
+    let c = env.config(&cdc_cfg());
+    let f = findings(&syncforge(&c, &["--json", "doctor"], None));
+    for check in [
+        "wal_level",
+        "replication privilege",
+        "publication sf_pub",
+        "source table public.lines",
+    ] {
+        has(&f, check, "ok");
+    }
+    has(&f, "replication slot", "warn");
+    ok(&syncforge(&c, &["run"], None));
+    let o = syncforge(&c, &["--json", "doctor"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    has(&findings(&o), "replication slot", "ok");
+    has(&findings(&o), "checkpoint @cdc", "ok");
+    // A destination that lost its checkpoint and a broken publication are failures (exit 1), reported together.
+    env.pg.exec("dst", "DELETE FROM syncforge.checkpoints");
+    env.pg.exec("src", "ALTER PUBLICATION sf_pub DROP TABLE lines");
+    let o = syncforge(&c, &["--json", "doctor"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let f = findings(&o);
+    has(&f, "publication sf_pub", "fail");
+    has(&f, "checkpoint @cdc", "fail");
+    let text = syncforge(&c, &["doctor"], None);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("FAIL publication sf_pub"));
+    ok(&syncforge(&c, &["drop-slot"], None));
+}

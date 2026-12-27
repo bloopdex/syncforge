@@ -9,8 +9,8 @@ use crate::source::PgSource;
 use crate::{pg_error, quote_ident, quote_literal, value_from_text};
 use serde_json::{Map, json};
 use std::collections::HashMap;
-use syncforge_core::config::CdcConfig;
-use syncforge_core::connector::{Position, ReadBatch, StreamBinding};
+use syncforge_core::config::{CdcConfig, Mode};
+use syncforge_core::connector::{Finding, Health, Position, ReadBatch, StreamBinding};
 use syncforge_core::model::{Change, Op, Record, Value, value_to_json};
 use syncforge_core::{Error, ErrorKind, Result};
 
@@ -44,6 +44,84 @@ fn slot_error(e: Error, cdc: &CdcConfig) -> Error {
     }
 }
 
+/// The publication publishes inserts, updates and deletes of every stream table, without row filters, and every
+/// synchronized column: otherwise the snapshot and the change log would disagree.
+pub(crate) fn check_publication(
+    c: &mut postgres::Client,
+    cdc: &CdcConfig,
+    tables: &[(String, String, Vec<String>)],
+    ctx: &str,
+) -> Result<()> {
+    let publ = c
+        .query_opt(
+            "SELECT pubinsert AND pubupdate AND pubdelete FROM pg_publication WHERE pubname = $1",
+            &[&cdc.publication],
+        )
+        .map_err(|e| pg_error(e, ctx))?;
+    match publ.map(|r| r.get::<_, bool>(0)) {
+        None => {
+            return Err(
+                Error::schema(format!("{ctx}: publication {} does not exist", cdc.publication)).with_hint(format!(
+                    "create it on the source: CREATE PUBLICATION {} FOR TABLE <the streams' tables>",
+                    cdc.publication
+                )),
+            );
+        }
+        Some(false) => {
+            return Err(Error::schema(format!(
+                "{ctx}: publication {} does not publish inserts, updates and deletes",
+                cdc.publication
+            ))
+            .with_hint(format!(
+                "ALTER PUBLICATION {} SET (publish = 'insert, update, delete')",
+                cdc.publication
+            )));
+        }
+        Some(true) => {}
+    }
+    let v15: bool = c
+        .query_one("SELECT current_setting('server_version_num')::int >= 150000", &[])
+        .map_err(|e| pg_error(e, ctx))?
+        .get(0);
+    for (schema, name, cols) in tables {
+        let q = if v15 {
+            "SELECT rowfilter IS NOT NULL, attnames::text[] FROM pg_publication_tables
+                     WHERE pubname = $1 AND schemaname = $2 AND tablename = $3"
+        } else {
+            "SELECT false, NULL::text[] FROM pg_publication_tables
+                     WHERE pubname = $1 AND schemaname = $2 AND tablename = $3"
+        };
+        let row = c
+            .query_opt(q, &[&cdc.publication, schema, name])
+            .map_err(|e| pg_error(e, ctx))?;
+        let qualified = format!("{}.{}", quote_ident(schema), quote_ident(name));
+        let Some(row) = row else {
+            return Err(Error::schema(format!(
+                "{ctx}: publication {} does not include {qualified}",
+                cdc.publication
+            ))
+            .with_hint(format!("ALTER PUBLICATION {} ADD TABLE {qualified}", cdc.publication)));
+        };
+        if row.get::<_, bool>(0) {
+            return Err(Error::schema(format!(
+                "{ctx}: publication {} filters rows of {qualified}; the snapshot would copy rows the change log omits",
+                cdc.publication
+            ))
+            .with_hint("publish the table without a WHERE clause"));
+        }
+        if let Some(published) = row.get::<_, Option<Vec<String>>>(1)
+            && let Some(c) = cols.iter().find(|c| !published.contains(c))
+        {
+            return Err(Error::schema(format!(
+                "{ctx}: publication {} does not publish column {c} of {qualified}",
+                cdc.publication
+            ))
+            .with_hint("publish every synchronized column (or none of the column list)"));
+        }
+    }
+    Ok(())
+}
+
 fn malformed() -> Error {
     Error::state("malformed cdc checkpoint").with_hint("run with --resync to start over")
 }
@@ -63,70 +141,7 @@ impl PgSource {
             .collect::<Result<_>>()?;
         self.conn.close_portal();
         let lsn = self.conn.with(|c, ctx| {
-            let publ = c
-                .query_opt(
-                    "SELECT pubinsert AND pubupdate AND pubdelete FROM pg_publication WHERE pubname = $1",
-                    &[&cdc.publication],
-                )
-                .map_err(|e| pg_error(e, ctx))?;
-            match publ.map(|r| r.get::<_, bool>(0)) {
-                None => {
-                    return Err(Error::schema(format!("{ctx}: publication {} does not exist", cdc.publication))
-                        .with_hint(format!(
-                            "create it on the source: CREATE PUBLICATION {} FOR TABLE <the streams' tables>",
-                            cdc.publication
-                        )));
-                }
-                Some(false) => {
-                    return Err(Error::schema(format!(
-                        "{ctx}: publication {} does not publish inserts, updates and deletes",
-                        cdc.publication
-                    ))
-                    .with_hint(format!(
-                        "ALTER PUBLICATION {} SET (publish = 'insert, update, delete')",
-                        cdc.publication
-                    )));
-                }
-                Some(true) => {}
-            }
-            let v15: bool = c
-                .query_one("SELECT current_setting('server_version_num')::int >= 150000", &[])
-                .map_err(|e| pg_error(e, ctx))?
-                .get(0);
-            for (schema, name, cols) in &tables {
-                let q = if v15 {
-                    "SELECT rowfilter IS NOT NULL, attnames::text[] FROM pg_publication_tables
-                     WHERE pubname = $1 AND schemaname = $2 AND tablename = $3"
-                } else {
-                    "SELECT false, NULL::text[] FROM pg_publication_tables
-                     WHERE pubname = $1 AND schemaname = $2 AND tablename = $3"
-                };
-                let row = c.query_opt(q, &[&cdc.publication, schema, name]).map_err(|e| pg_error(e, ctx))?;
-                let qualified = format!("{}.{}", quote_ident(schema), quote_ident(name));
-                let Some(row) = row else {
-                    return Err(Error::schema(format!(
-                        "{ctx}: publication {} does not include {qualified}",
-                        cdc.publication
-                    ))
-                    .with_hint(format!("ALTER PUBLICATION {} ADD TABLE {qualified}", cdc.publication)));
-                };
-                if row.get::<_, bool>(0) {
-                    return Err(Error::schema(format!(
-                        "{ctx}: publication {} filters rows of {qualified}; the snapshot would copy rows the change log omits",
-                        cdc.publication
-                    ))
-                    .with_hint("publish the table without a WHERE clause"));
-                }
-                if let Some(published) = row.get::<_, Option<Vec<String>>>(1)
-                    && let Some(c) = cols.iter().find(|c| !published.contains(c))
-                {
-                    return Err(Error::schema(format!(
-                        "{ctx}: publication {} does not publish column {c} of {qualified}",
-                        cdc.publication
-                    ))
-                    .with_hint("publish every synchronized column (or none of the column list)"));
-                }
-            }
+            check_publication(c, cdc, &tables, ctx)?;
             let slot = c
                 .query_opt(
                     "SELECT plugin::text, database = current_database() FROM pg_replication_slots WHERE slot_name = $1",
@@ -134,7 +149,9 @@ impl PgSource {
                 )
                 .map_err(|e| pg_error(e, ctx))?;
             if let Some(s) = slot {
-                if s.get::<_, Option<String>>(0).as_deref() != Some("pgoutput") || !s.get::<_, Option<bool>>(1).unwrap_or(false) {
+                if s.get::<_, Option<String>>(0).as_deref() != Some("pgoutput")
+                    || !s.get::<_, Option<bool>>(1).unwrap_or(false)
+                {
                     return Err(Error::config(format!(
                         "{ctx}: replication slot {} exists but is not a pgoutput slot of this database",
                         cdc.slot
@@ -503,4 +520,143 @@ fn record_key_only(bindings: &[StreamBinding], r: &Rel, tuple: &[Datum]) -> Resu
         .with_hint("the table's replica identity must cover the stream's key (see docs/connectors.md)"));
     }
     Ok((rec, Vec::new()))
+}
+
+/// WAL retained by a slot above which `doctor` warns.
+const LAG_WARN_BYTES: i64 = 1 << 30;
+
+impl PgSource {
+    /// `syncforge doctor` checks: cursor indexes (incremental); server settings, privileges, publication and slot
+    /// health (cdc). Read-only.
+    pub(crate) fn diagnose_source(
+        &mut self,
+        mode: Mode,
+        cdc: Option<&CdcConfig>,
+        bindings: &[StreamBinding],
+    ) -> Result<Vec<Finding>> {
+        let mut out = Vec::new();
+        let mut tables = Vec::new();
+        for b in bindings {
+            let t = self.table(b)?;
+            tables.push((t.info.schema, t.info.name, t.info.qualified, b.config.cursor.clone()));
+        }
+        self.conn.close_portal();
+        if mode == Mode::Incremental {
+            for (_, _, qualified, cursor) in &tables {
+                let Some(cursor) = cursor else { continue };
+                let indexed: bool = self.conn.with(|c, ctx| {
+                    c.query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                         WHERE i.indrelid = $1::text::regclass AND a.attname = $2)",
+                        &[qualified, cursor],
+                    )
+                    .map(|r| r.get(0))
+                    .map_err(|e| pg_error(e, ctx))
+                })?;
+                out.push(if indexed {
+                    Finding::new(format!("cursor index {qualified}"), Health::Ok, format!("an index starts with {cursor}"))
+                } else {
+                    Finding::new(
+                        format!("cursor index {qualified}"),
+                        Health::Warn,
+                        format!("no index starts with {cursor}: every run scans the whole table (CREATE INDEX ON {qualified} ({cursor}))"),
+                    )
+                });
+            }
+        }
+        let Some(cdc) = cdc else { return Ok(out) };
+        let (wal_level, replication): (String, bool) = self.conn.with(|c, ctx| {
+            c.query_one(
+                "SELECT current_setting('wal_level'), rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user",
+                &[],
+            )
+            .map(|r| (r.get(0), r.get(1)))
+            .map_err(|e| pg_error(e, ctx))
+        })?;
+        out.push(match wal_level.as_str() {
+            "logical" => Finding::new("wal_level", Health::Ok, "logical"),
+            other => Finding::new(
+                "wal_level",
+                Health::Fail,
+                format!("{other}: cdc needs wal_level = logical (set it and restart the server)"),
+            ),
+        });
+        out.push(if replication {
+            Finding::new(
+                "replication privilege",
+                Health::Ok,
+                "the source role may use replication slots",
+            )
+        } else {
+            Finding::new(
+                "replication privilege",
+                Health::Fail,
+                "the source role lacks the REPLICATION attribute (ALTER ROLE <role> REPLICATION)",
+            )
+        });
+        let pub_tables: Vec<(String, String, Vec<String>)> = tables
+            .iter()
+            .zip(bindings)
+            .map(|((s, n, ..), b)| {
+                (
+                    s.clone(),
+                    n.clone(),
+                    b.schema.columns.iter().map(|c| c.name.clone()).collect(),
+                )
+            })
+            .collect();
+        let check = format!("publication {}", cdc.publication);
+        out.push(
+            match self.conn.with(|c, ctx| check_publication(c, cdc, &pub_tables, ctx)) {
+                Ok(()) => Finding::new(
+                    check,
+                    Health::Ok,
+                    "publishes every stream's inserts, updates and deletes",
+                ),
+                Err(e) => Finding::from_error(check, &e),
+            },
+        );
+        let slot = self.conn.with(|c, ctx| {
+            c.query_opt(
+                "SELECT active, wal_status, pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
+                 FROM pg_replication_slots WHERE slot_name = $1 AND database = current_database()",
+                &[&cdc.slot],
+            )
+            .map_err(|e| pg_error(e, ctx))
+        })?;
+        let check = format!("replication slot {}", cdc.slot);
+        out.push(match slot {
+            None => Finding::new(
+                check,
+                Health::Warn,
+                "does not exist: the first run creates it; after a run, the pipeline needs --resync",
+            ),
+            Some(r) => {
+                let (active, status, lag): (bool, Option<String>, Option<i64>) = (r.get(0), r.get(1), r.get(2));
+                let lag = lag.unwrap_or(0);
+                let retained = format!("retains {} MiB of WAL", lag / (1 << 20));
+                match status.as_deref() {
+                    Some("lost") => Finding::new(
+                        check,
+                        Health::Fail,
+                        "the server removed WAL it needed (wal_status lost): run --resync",
+                    ),
+                    Some("unreserved") => Finding::new(
+                        check,
+                        Health::Warn,
+                        format!("{retained}; past max_wal_size and at risk of being lost: run the pipeline now"),
+                    ),
+                    _ if active => Finding::new(check, Health::Warn, format!("{retained}; in use by another session")),
+                    _ if lag > LAG_WARN_BYTES => Finding::new(
+                        check,
+                        Health::Warn,
+                        format!("{retained}: run the pipeline more often, or drop-slot it if retired"),
+                    ),
+                    _ => Finding::new(check, Health::Ok, retained),
+                }
+            }
+        });
+        Ok(out)
+    }
 }

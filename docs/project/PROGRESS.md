@@ -15,7 +15,7 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 | Version | Scope | Status |
 |---|---|---|
 | v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | **released 2026-12-27** (`v1.0.0` on `8823f85`; docs/release/1.0.0.md) |
-| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | in progress: CDC, schema-change detection, transforms, conflict detection done |
+| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | in progress: CDC, schema-change detection, transforms, conflict detection, doctor done |
 | v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | planned |
 | v4.0.0 | Bidirectional PG↔PG (origins + commit timestamps), conflict extensibility, management REST API, stable library API, config v2 + migration, packaging | planned |
 
@@ -28,6 +28,7 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 - 2026-12-27: v2 slice 1 — `mode: cdc` (pgoutput peeked from a slot, advanced only after the destination commit; ADR-008), multi-stream transactional apply (contract change), schema-change detection for incremental/cdc (state schema v2), `drop-slot`. New scenarios F19–F21. Mutation checks: disabling the TOAST fill or consuming the slot at read both fail tests.
 - 2026-12-27: CDC slice CI green (run 52101346805). v2 slice 2 — transforms (filter → delete, keyed-hash/redact masks, rename) applied at the engine's commit and in reconcile; changed transform refused in incremental/cdc; `Engine::new`. Mutation check: disabling the filter fails the e2e test.
 - 2026-12-27: Transforms CI green (run 52103082189). v2 slice 3 — conflict detection (ADR-009): row hashes kept in the destination transaction, `FOR UPDATE` check, `on_conflict: fail|dead_letter`, resync re-adopts. F22. P2 fixed (unchanged hashes were rewritten: rerun 4.57 s → ~3.5 s at 100k); CDC + conflict benchmarks recorded. Mutation check: disabling the verdict fails the e2e and SQLite tests.
+- 2026-12-27: Conflicts CI green (run 52104426511). v2 slice 4 — `syncforge doctor` + `Source::diagnose` (PostgreSQL: cursor index, wal_level, REPLICATION, publication, slot lag/wal_status), checkpoint comparison; publication check shared with cdc_start.
 
 ## Defects found (regression test for each, except where stated)
 | # | Found by | Defect | Fix | Regression test |

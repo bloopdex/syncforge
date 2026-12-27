@@ -103,6 +103,48 @@ pub trait Source: Send {
     fn cdc_drop(&mut self, _cdc: &CdcConfig) -> Result<bool> {
         Err(Error::config("this source does not support mode cdc"))
     }
+
+    /// Operational checks beyond discovery (`syncforge doctor`): settings, privileges, retained resources,
+    /// missing indexes. Must not change the source.
+    fn diagnose(&mut self, _mode: Mode, _cdc: Option<&CdcConfig>, _bindings: &[StreamBinding]) -> Result<Vec<Finding>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    Ok,
+    /// Works, but needs attention (cost, risk, a pending action).
+    Warn,
+    /// A run would fail, or data is at risk.
+    Fail,
+}
+
+/// One result of `syncforge doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Finding {
+    pub check: String,
+    pub health: Health,
+    pub detail: String,
+}
+
+impl Finding {
+    pub fn new(check: impl Into<String>, health: Health, detail: impl Into<String>) -> Finding {
+        Finding {
+            check: check.into(),
+            health,
+            detail: detail.into(),
+        }
+    }
+    /// A failed check from an error, with its hint.
+    pub fn from_error(check: impl Into<String>, e: &Error) -> Finding {
+        let detail = match &e.hint {
+            Some(h) => format!("{} (hint: {h})", e.message),
+            None => e.message.clone(),
+        };
+        Finding::new(check, Health::Fail, detail)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
