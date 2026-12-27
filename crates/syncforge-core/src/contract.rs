@@ -224,6 +224,45 @@ pub fn destination_suite(f: &mut dyn DestinationFixture) {
     }
     drop(d);
 
+    // Parallel workers (ADR-010): sessions of one run apply different streams at once, each fenced by its stream
+    // lock.
+    if caps.parallel_apply {
+        let (mut w1, mut w2) = (f.destination(), f.destination());
+        ok(w1.prepare("contract_p", &both), "prepare (worker 1)");
+        ok(w2.prepare("contract_p", &both), "prepare (worker 2)");
+        ok(w1.lock("contract_p:contract_a"), "stream lock");
+        let e = w2
+            .lock("contract_p:contract_a")
+            .expect_err("contract: a stream lock held by another session must refuse");
+        assert_eq!(
+            e.kind,
+            ErrorKind::Locked,
+            "contract: stream lock contention is Locked: {e}"
+        );
+        ok(w2.lock("contract_p:contract_b"), "stream locks are per stream");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ok(
+                    w1.apply("contract_p", "contract_a", &both, &[up(0, 100, "p")], &pos(1)),
+                    "apply",
+                )
+            });
+            s.spawn(|| {
+                ok(
+                    w2.apply("contract_p", "contract_b", &both, &[up(1, 100, "q")], &pos(2)),
+                    "apply",
+                )
+            });
+        });
+        for (scope, n) in [("contract_a", 1), ("contract_b", 2)] {
+            assert_eq!(
+                ok(w1.read_checkpoint("contract_p", scope), "read_checkpoint"),
+                Some(pos(n)),
+                "contract: concurrent batches each land with their checkpoint"
+            );
+        }
+    }
+
     // Conflict detection (ADR-009).
     if caps.conflict_detection {
         let c = binding(0, "contract_c", OnConflict::Fail);

@@ -55,7 +55,7 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
-pub trait StateStore {
+pub trait StateStore: Send {
     fn start_run(&mut self, pipeline: &str, mode: &str) -> Result<i64>;
     fn finish_run(&mut self, run: i64, status: RunStatus, stats: &RunStats, error: Option<&str>) -> Result<()>;
     fn checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<Option<Position>>;

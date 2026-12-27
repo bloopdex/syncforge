@@ -512,8 +512,10 @@ fn run_pipeline(cfg: &Config, p: &PipelineConfig, resync: bool, log: &Logger) ->
     let mut source = make_source(&p.source)?;
     let mut destination = make_destination(&p.destination)?;
     let mut state = SqliteState::open(&cfg.state)?;
-    let mut engine = Engine::new(p, source.as_mut(), destination.as_mut(), &mut state, log.clone());
-    engine.run(RunOptions { resync })
+    let workers = || Ok((make_source(&p.source)?, make_destination(&p.destination)?));
+    Engine::new(p, source.as_mut(), destination.as_mut(), &mut state, log.clone())
+        .with_workers(&workers)
+        .run(RunOptions { resync })
 }
 
 fn human_report(r: &RunReport) -> String {

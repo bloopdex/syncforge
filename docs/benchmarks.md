@@ -10,7 +10,8 @@ between sessions.
 ```sh
 cargo build --release -p syncforge-bench
 SYNCFORGE_PG_BIN=/path/to/postgres/bin ./target/release/syncforge-bench [rows] [scenarios]
-# scenarios (comma-separated, default all): full_pg_pg, batch_sizes, text_keys, incremental, reconcile, sqlite
+# scenarios (comma-separated, default all): full_pg_pg, batch_sizes, text_keys, incremental, conflicts, cdc,
+#   reconcile, sqlite, headroom
 ```
 
 The harness starts a throwaway PostgreSQL cluster (`fsync=off`, source and destination databases in the **same**
@@ -18,6 +19,9 @@ cluster), seeds synthetic rows (`orders`: bigint key, int, text, numeric, timest
 email text primary key), runs each scenario through the real engine, and prints one JSON line per scenario.
 Because source and destination share one cluster and one disk, the numbers are a lower bound for a typical
 two-host deployment, and `fsync=off` makes them an upper bound for commit cost. Compare runs only with each other.
+
+On hosted runners: run the `bench` workflow (Actions → bench → Run workflow) with a row count and scenarios. It
+runs on Linux and Windows; hosted runners are shared, so compare scenarios within one run only.
 
 ## Scenarios
 
@@ -32,6 +36,7 @@ two-host deployment, and `fsync=off` makes them an upper bound for commit cost. 
 | `full_pg_sqlite` | Full copy into a SQLite file |
 | `conflicts_{overwrite,detect}_{initial,unchanged_rerun}` | The full copy and rerun without and with conflict detection (`on_conflict: fail`, ADR-009) |
 | `cdc_snapshot` / `_1pct_changed_one_txn` / `_single_row_txns` / `_no_change` | CDC: first run (slot + snapshot), then the log after one 1% `UPDATE`, after 1000 one-row transactions, and with nothing to read |
+| `headroom_*` | What parallel execution could buy (v3): a source scan alone, one copy, then four 100k-row tables as one four-stream pipeline, as four pipelines in series and as four pipelines on four threads (twice, interleaved) |
 
 ## Baseline — 2026-12-27, Windows 11, x86_64, PostgreSQL 18.7 (local), release build
 
@@ -154,3 +159,34 @@ The v1.0.0 bench binary (built from the tag) and the 2.0.0 candidate, run altern
 source record, even with no transform. `Transform::record` now takes the record by value. The 2–4% that remains
 is close to the run-to-run spread and was not investigated further. Neither difference was judged to warrant work before
 release.
+
+## Parallel headroom (v3 decision) — 2026-12-27, 100k rows per table
+
+The `headroom` scenario on three machines: the local Windows 11 machine (16 CPUs, PostgreSQL 18.7 portable) and
+the hosted runners of `bench` run [52113048982](https://github.com/bloopdex/syncforge/actions/runs/52113048982)
+(4 CPUs each; Ubuntu with PostgreSQL 18.7, Windows with PostgreSQL 17.12). Source and destination share one cluster,
+so the concurrent case also competes for the same server.
+
+| Scenario | local Windows (16 CPUs) | Linux runner (4) | Windows runner (4) |
+|---|---|---|---|
+| source scan only (1 table) | 0.37 s | 0.16 s | 0.42 s |
+| full copy (1 table) | 1.69–1.78 s | 1.02 s | 3.15 s |
+| 4 tables, 4 pipelines in series | 6.5–7.8 s | 4.01 / 4.21 s | 13.57 / 12.67 s |
+| 4 tables, one 4-stream pipeline | 8.5–10.2 s | 4.00 / 4.18 s | 12.52 / 12.21 s |
+| 4 tables, 4 pipelines on 4 threads | 1.98–2.48 s | 1.67 / 1.69 s | 6.69 / 6.41 s |
+| 4 tables, one pipeline with `parallelism: 4` (built, ADR-010) | 2.15 / 1.93 s (same bench run, sequential pipeline: 8.47 / 8.72 s) | not run yet | not run yet |
+
+- **Concurrent streams pay off:** 3.3–3.5× locally, 2.4× on the 4-CPU Linux runner, 2.0× on the Windows runner,
+  with source and destination on the same server.
+- **Overlapping a stream's read with its writes would not, on its own:** reading is 16–22% of a copy, so that bounds
+  the saving.
+- **The local machine's sessions slow down; the runners' do not.** Locally, one destination session gets ~1.8×
+  slower per batch after 150–200 batches of 1000 rows (one table or several); the server's own `bind`/`execute`
+  timings (`log_min_duration_statement`) double, backend memory does not grow, and a new connection restores the
+  speed. v1.0.0 behaves the same (1M-row copy, paired: 26.3/31.4 s v1, 27.1/29.7 s v2), which is also why 1M rows
+  now take ~27 s against the 18.3 s baseline above. Neither runner shows it (one pipeline ≈ pipelines in series), so
+  it is a property of this machine's PostgreSQL build, not of SyncForge; not worked around.
+
+Decision: v3.0.0 builds concurrent streams (`parallelism` per pipeline, each worker with its own source and
+destination sessions; ADR-010) and measures partitioned snapshots of one large table before building them. Built:
+the `headroom_4_streams_parallelism_4` row above is the engine itself, about 4× the sequential pipeline locally.

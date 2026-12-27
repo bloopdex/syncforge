@@ -156,6 +156,10 @@ as one batch of N changes.
   every reconnect. If it is held when re-taking it (the server may not have noticed our dropped session yet, or
   another process took it in between), the attempt is retried like a connection error; nothing is written
   without the lock.
+- **Stream locks:** `pg_try_advisory_lock(1600082758, hashtext('<pipeline>:<stream scope>'))`, taken by the
+  session that writes the stream (a worker with `parallelism` above 1, or the single session), held and re-taken
+  like the run lock. A stream whose lock is held elsewhere fails with "another SyncForge run is writing stream …"
+  ([ADR-010](adr/010-concurrent-streams-with-per-stream-locks.md)).
 - **Table checks:** see [configuration](configuration.md#destination-table-requirements).
 
 ## SQLite destination

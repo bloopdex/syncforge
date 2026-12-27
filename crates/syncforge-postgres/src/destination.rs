@@ -39,7 +39,8 @@ pub struct PgDestination {
     ep: Endpoint,
     client: Option<Client>,
     scan_conn: Conn,
-    locked: Option<String>,
+    /// Run locks held (the pipeline's, then one per stream), re-taken by a new connection.
+    locked: Vec<String>,
     tables: HashMap<String, DestTable>,
 }
 
@@ -62,7 +63,7 @@ impl PgDestination {
             scan_conn: Conn::new(ep.clone(), true, "destination"),
             ep,
             client: None,
-            locked: None,
+            locked: Vec::new(),
             tables: HashMap::new(),
         }
     }
@@ -77,7 +78,7 @@ impl PgDestination {
     fn client(&mut self) -> Result<&mut Client> {
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
             let mut c = connect(&self.ep, false)?;
-            if let Some(p) = &self.locked {
+            for p in &self.locked {
                 try_lock(&mut c, p, &self.ctx()).map_err(|mut e| {
                     e.kind = ErrorKind::Connection;
                     e
@@ -105,12 +106,9 @@ impl PgDestination {
     }
 }
 
-fn try_lock(c: &mut Client, pipeline: &str, ctx: &str) -> Result<()> {
+fn try_lock(c: &mut Client, name: &str, ctx: &str) -> Result<()> {
     let got: bool = c
-        .query_one(
-            "SELECT pg_try_advisory_lock($1, hashtext($2))",
-            &[&LOCK_CLASS, &pipeline],
-        )
+        .query_one("SELECT pg_try_advisory_lock($1, hashtext($2))", &[&LOCK_CLASS, &name])
         .map_err(|e| pg_error(e, ctx))?
         .get(0);
     if got {
@@ -118,7 +116,10 @@ fn try_lock(c: &mut Client, pipeline: &str, ctx: &str) -> Result<()> {
     } else {
         Err(Error::new(
             ErrorKind::Locked,
-            format!("{ctx}: another SyncForge run holds pipeline {pipeline}"),
+            match name.split_once(':') {
+                Some((p, stream)) => format!("{ctx}: another SyncForge run is writing stream {stream} of pipeline {p}"),
+                None => format!("{ctx}: another SyncForge run holds pipeline {name}"),
+            },
         )
         .with_hint("wait for it to finish; the lock is released automatically when that process exits"))
     }
@@ -304,6 +305,7 @@ impl Destination for PgDestination {
             idempotent: true,
             exclusive_lock: true,
             conflict_detection: true,
+            parallel_apply: true,
         }
     }
 
@@ -311,7 +313,9 @@ impl Destination for PgDestination {
         let ctx = self.ctx();
         let c = self.client()?;
         try_lock(c, pipeline, &ctx)?;
-        self.locked = Some(pipeline.to_string());
+        if !self.locked.iter().any(|l| l == pipeline) {
+            self.locked.push(pipeline.to_string());
+        }
         Ok(())
     }
 

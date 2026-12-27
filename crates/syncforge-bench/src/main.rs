@@ -55,6 +55,7 @@ fn pipeline(name: &str, src: Endpoint, dst: Endpoint, mode: Mode, batch: usize, 
         retry: RetryPolicy::default(),
         cdc: None,
         mask_key: None,
+        parallelism: 1,
         streams: vec![s],
     }
 }
@@ -69,8 +70,16 @@ impl Bench {
     fn run(&self, p: &PipelineConfig, dst: &mut dyn Destination) -> (Duration, serde_json::Value) {
         let mut src = PgSource::new(p.source.clone());
         let mut state = SqliteState::open(&self.dir.path().join("state.db")).unwrap();
+        // Workers of `parallelism` above 1 (the PostgreSQL scenarios only).
+        let workers = || -> syncforge_core::Result<(Box<dyn Source>, Box<dyn Destination>)> {
+            Ok((
+                Box::new(PgSource::new(p.source.clone())),
+                Box::new(PgDestination::new(p.destination.clone())),
+            ))
+        };
         let t = Instant::now();
         let r = Engine::new(p, &mut src, dst, &mut state, self.log.clone())
+            .with_workers(&workers)
             .run(RunOptions::default())
             .unwrap();
         let el = t.elapsed();
@@ -378,6 +387,11 @@ fn main() {
             seq.streams = (0..K).map(table).collect();
             let (el, st) = b.pg_run(&seq);
             report("headroom_4_streams_one_pipeline", n * K as u64, el, st);
+            fresh();
+            seq.name = format!("par_r{round}");
+            seq.parallelism = K;
+            let (el, st) = b.pg_run(&seq);
+            report("headroom_4_streams_parallelism_4", n * K as u64, el, st);
             fresh();
             let t = Instant::now();
             std::thread::scope(|sc| {

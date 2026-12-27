@@ -158,6 +158,10 @@ pub struct Capabilities {
     /// Streams with `on_conflict` other than `overwrite` are supported: the destination tracks the rows it writes
     /// and calls `conflict::check` in the batch transaction (ADR-009).
     pub conflict_detection: bool,
+    /// Several sessions of one run may apply batches of different streams at once (`parallelism` above 1). Such a
+    /// destination also takes a lock per stream (`lock` with `"<pipeline>:<stream scope>"`), so a second runner is
+    /// kept off every stream a worker is still writing.
+    pub parallel_apply: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]

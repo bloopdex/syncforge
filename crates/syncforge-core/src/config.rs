@@ -32,6 +32,8 @@ struct PipelineWire {
     #[serde(default)]
     batch_size: Option<usize>,
     #[serde(default)]
+    parallelism: Option<usize>,
+    #[serde(default)]
     on_invalid: Option<String>,
     #[serde(default)]
     retry: Option<RetryWire>,
@@ -316,6 +318,8 @@ pub struct PipelineConfig {
     pub destination: Endpoint,
     pub mode: Mode,
     pub batch_size: usize,
+    /// Streams synchronized at once, each with its own source and destination sessions (1 = one after another).
+    pub parallelism: usize,
     pub on_invalid: OnInvalid,
     pub retry: RetryPolicy,
     /// Set exactly when `mode` is `cdc`.
@@ -435,6 +439,14 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
         let batch_size = p.batch_size.unwrap_or(1000);
         if !(1..=100_000).contains(&batch_size) {
             errors.push(format!("{at}.batch_size: must be between 1 and 100000"));
+        }
+        let parallelism = p.parallelism.unwrap_or(1);
+        if !(1..=64).contains(&parallelism) {
+            errors.push(format!("{at}.parallelism: must be between 1 and 64"));
+        } else if parallelism > 1 && mode == Mode::Cdc {
+            errors.push(format!(
+                "{at}.parallelism: cdc applies one ordered change log; parallelism applies to full and incremental"
+            ));
         }
         let on_invalid = match p.on_invalid.as_deref() {
             None | Some("fail") => OnInvalid::Fail,
@@ -585,6 +597,7 @@ fn validate(w: FileWire, path: &Path, base: &Path, errors: &mut Vec<String>) -> 
             destination,
             mode,
             batch_size,
+            parallelism,
             on_invalid,
             retry,
             cdc,
@@ -767,6 +780,7 @@ pipelines:
         let c = parse_str(OK).unwrap();
         let p = &c.pipelines[0];
         assert_eq!(p.batch_size, 1000);
+        assert_eq!(p.parallelism, 1);
         assert_eq!(p.on_invalid, OnInvalid::Fail);
         assert_eq!(p.streams[0].destination, "public.orders");
         assert_eq!(p.streams[0].lookback, None);
@@ -793,6 +807,7 @@ pipelines:
     destination: { kind: sqlite }
     mode: sometimes
     batch_size: 0
+    parallelism: 0
     streams: []
 "#;
         let e = parse_str(bad).unwrap_err().message;
@@ -804,11 +819,26 @@ pipelines:
             "path: required",
             "unknown mode",
             "batch_size",
+            "parallelism",
             "at least one stream",
         ] {
             assert!(e.contains(needle), "missing {needle:?} in {e}");
         }
         assert!(!e.contains("secret"), "password leaked into the error: {e}");
+    }
+
+    #[test]
+    fn parallelism_is_for_full_and_incremental() {
+        let s = OK.replace("    mode: incremental\n", "    mode: incremental\n    parallelism: 4\n");
+        assert_eq!(parse_str(&s).unwrap().pipelines[0].parallelism, 4);
+        let s = OK
+            .replace(
+                "    mode: incremental\n",
+                "    mode: cdc\n    parallelism: 2\n    cdc: { publication: p }\n",
+            )
+            .replace("cursor: updated_at, ", "");
+        let e = parse_str(&s).unwrap_err().message;
+        assert!(e.contains("parallelism: cdc applies one ordered change log"), "{e}");
     }
 
     #[test]

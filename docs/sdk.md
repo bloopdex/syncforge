@@ -43,6 +43,10 @@ dead letters, transforms and conflict detection. A configuration can also be bui
 outcomes. `run` returns `Err` only when the run could not be recorded; a failed run is a report whose `status` is
 `failed`. `reconcile::compare` is the comparison behind `syncforge reconcile`.
 
+For `parallelism` above 1, give the engine a factory that opens one more source and destination session per
+worker: `Engine::new(…).with_workers(&|| Ok((Box::new(PgSource::new(p.source.clone())) as _,
+Box::new(PgDestination::new(p.destination.clone())) as _)))`. Without it, such a pipeline is refused.
+
 ## Writing a connector
 
 Implement `syncforge_core::connector::Source` or `Destination`. The doc comments on each method are the contract.
@@ -62,8 +66,10 @@ The essentials:
   isolation. `Locked` means another runner holds the pipeline. A value the destination cannot store exactly is
   refused, never altered.
 - `capabilities()` states what is promised: `transactional`, `idempotent`, `exclusive_lock`,
-  `conflict_detection`. For conflict detection, call `syncforge_core::conflict::check` inside the batch
-  transaction, with the current row read under lock (ADR-009).
+  `conflict_detection`, `parallel_apply`. For conflict detection, call `syncforge_core::conflict::check` inside
+  the batch transaction, with the current row read under lock (ADR-009). With `parallel_apply`, several sessions
+  of one run apply different streams at once, and `lock` is also called with `"<pipeline>:<stream scope>"` names:
+  each such lock must exclude other sessions like the pipeline lock (ADR-010).
 
 **Source**
 - `discover` resolves a stream's columns, types and key, and refuses what it cannot read faithfully. `read`

@@ -95,6 +95,10 @@ More examples, including incremental sync, CDC with masking and conflict detecti
 | `incremental` | Rows whose cursor column (`updated_at`, a sequence…) moved since the last run | Through a soft-delete column | Large tables with a reliable change timestamp |
 | `cdc` | Committed changes from the PostgreSQL WAL through a logical replication slot (pgoutput), after a first snapshot | Yes, every delete | Exact replicas that need deletes and source transactions applied whole, in commit order ([setup](docs/connectors.md#change-data-capture-mode-cdc)) |
 
+Pipelines with several tables can synchronize them concurrently with `parallelism: N` (`full` and `incremental`,
+PostgreSQL destinations): about 4× faster for four tables in our measurements, each table still fenced so no two
+runners ever write it at once.
+
 ## Documentation
 
 | | |
@@ -104,7 +108,7 @@ More examples, including incremental sync, CDC with masking and conflict detecti
 | [Guarantees](docs/guarantees.md) | Promises, limits and recovery behavior |
 | [Connectors](docs/connectors.md) | Type mappings, privileges and per-database behavior |
 | [Security](docs/security.md) | Threat model and controls |
-| [Testing](docs/testing.md) | The test suite and the 22 failure scenarios |
+| [Testing](docs/testing.md) | The test suite and the 23 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
 | [Library and connectors](docs/sdk.md) | Embedding the engine, writing a connector, the contract suite |

@@ -16,7 +16,7 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 |---|---|---|
 | v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | **released 2026-12-27** (`v1.0.0` on `8823f85`; docs/release/1.0.0.md) |
 | v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | **released** 2026-12-27 (tag on `8cbdf98`; docs/release/2.0.0.md). HTTP destination **deferred** (not built; no measured demand, and it cannot be transactional, see research §risks) |
-| v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | planned |
+| v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | in progress: headroom measured (docs/benchmarks.md); concurrent streams with per-stream fencing built (ADR-010, F23). Read/write pipelining not built (bounded by the 16–22% read share); multi-machine leases not built (no measured need); partitioned snapshots pending measurement |
 | v4.0.0 | Bidirectional PG↔PG (origins + commit timestamps), conflict extensibility, management REST API, stable library API, config v2 + migration, packaging | planned |
 
 ## Log

@@ -6,6 +6,18 @@ options, exit codes, `--json` output fields) are the public interface.
 
 ## [Unreleased]
 
+### Added
+- `parallelism: N` (pipeline, default 1): `full` and `incremental` streams are synchronized concurrently by up to N
+  workers, each with its own source and destination connections, for PostgreSQL destinations. Every stream is also
+  fenced by its own lock, so a second runner can never write a stream a worker is writing (ADR-010). Measured
+  about 4× faster for four tables with `parallelism: 4` (docs/benchmarks.md).
+- `syncforge-bench headroom` and an on-demand `bench` workflow (hosted Linux and Windows runners).
+
+### Changed
+- Connector contract: `Capabilities` gained `parallel_apply`; destinations with it are also locked per stream
+  (`lock("<pipeline>:<stream scope>")`). `StateStore` requires `Send`. Library: `Engine::with_workers`.
+- PostgreSQL: every run also takes one advisory lock per stream.
+
 ## [2.0.0] — 2026-12-27
 
 Upgrading from 1.x: configuration files keep working unchanged, and the state store is migrated on open (after

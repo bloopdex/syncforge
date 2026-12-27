@@ -95,6 +95,12 @@ stream phase loop:
 `Destination::apply` takes every stream binding of the pipeline; `Change::stream` indexes them, so one batch can
 mix streams. Full and incremental batches carry one stream.
 
+With `parallelism: N` above 1 (`full` and `incremental`; [ADR-010](adr/010-concurrent-streams-with-per-stream-locks.md)), the
+main session locks, discovers, checks and prepares as above, then up to N workers (threads) take streams in
+configuration order. Each worker has its own source and destination sessions, opened by the factory given to
+`Engine::with_workers`, and runs the per-stream loop above unchanged; the state store is shared behind a mutex.
+Every stream is also guarded by its own destination lock (I7), in sequential runs too.
+
 Transforms (`core::transform`, configured per stream) sit between the two: each upsert is filtered (a rejected
 row becomes a delete of its key), masked and renamed. The destination is prepared and written with the
 transformed binding; the source is read with the original one. Reconciliation applies the same transform to the
@@ -115,7 +121,7 @@ re-applying.
 | I4 | Invalid records are never dropped silently | `on_invalid: fail` (default) stops; `dead_letter` records key + reason; both counted in the run |
 | I5 | Conflicts are never resolved silently | One-way pipelines treat the destination as a replica by default (`on_conflict: overwrite`); with `fail` or `dead_letter`, edits to rows SyncForge wrote are detected against stored row hashes (ADR-009). Bidirectional conflicts *(planned, v4)* |
 | I6 | Credentials never appear in logs, errors, state or history | `Secret` with redacted `Debug`/`Display`; passwords only from env/file; URL passwords refused; PostgreSQL `DETAIL` never copied into messages; leak tests |
-| I7 | Only one runner applies a given pipeline at a time | PostgreSQL: session advisory lock, re-taken on every reconnect; SQLite: OS file lock. A second runner exits with code 4 |
+| I7 | Only one runner applies a given pipeline at a time, and only one session writes a given stream | PostgreSQL: session advisory locks for the pipeline and for each stream (`<pipeline>:<scope>`), re-taken on every reconnect; SQLite: OS file lock. A second runner exits with code 4 (pipeline) or fails the stream (stream lock) |
 
 ### 4.2 Recovery
 

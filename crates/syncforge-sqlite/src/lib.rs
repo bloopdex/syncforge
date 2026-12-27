@@ -346,6 +346,7 @@ impl Destination for SqliteDestination {
             idempotent: true,
             exclusive_lock: true,
             conflict_detection: true,
+            parallel_apply: false,
         }
     }
 

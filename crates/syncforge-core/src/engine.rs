@@ -15,7 +15,8 @@ use crate::{Error, ErrorKind, Result, failpoint};
 use serde_json::json;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The checkpoint scope of a CDC pipeline's change log position (stream scopes are destination table names).
@@ -58,7 +59,12 @@ pub struct Engine<'a> {
     pub log: Logger,
     /// What the destination sees: each stream's transform and its destination-side binding (set per run).
     out: Arc<Output>,
+    /// Opens the extra source and destination sessions of `parallelism` workers.
+    workers: Option<&'a ConnectorFactory<'a>>,
 }
+
+/// Opens one more source and destination session for a pipeline (each worker of a parallel run owns one pair).
+pub type ConnectorFactory<'f> = dyn Fn() -> Result<(Box<dyn Source>, Box<dyn Destination>)> + Sync + 'f;
 
 #[derive(Default)]
 struct Output {
@@ -81,7 +87,15 @@ impl<'a> Engine<'a> {
             state,
             log,
             out: Arc::default(),
+            workers: None,
         }
+    }
+
+    /// Lets the run use `parallelism` workers, each with the sessions `factory` opens. Without it, a pipeline with
+    /// `parallelism` above 1 is refused.
+    pub fn with_workers(mut self, factory: &'a ConnectorFactory<'a>) -> Self {
+        self.workers = Some(factory);
+        self
     }
 }
 
@@ -115,6 +129,41 @@ pub fn retry<T>(
             }
             other => return other,
         }
+    }
+}
+
+/// A mutex guard that survives poisoning: a worker that panicked has already failed its run.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The run's state store, shared by the workers of a parallel run.
+struct SharedState<'s, 'a, 'b>(&'s Mutex<&'a mut (dyn StateStore + 'b)>);
+
+impl StateStore for SharedState<'_, '_, '_> {
+    fn start_run(&mut self, pipeline: &str, mode: &str) -> Result<i64> {
+        lock(self.0).start_run(pipeline, mode)
+    }
+    fn finish_run(&mut self, run: i64, status: RunStatus, stats: &RunStats, error: Option<&str>) -> Result<()> {
+        lock(self.0).finish_run(run, status, stats, error)
+    }
+    fn checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<Option<Position>> {
+        lock(self.0).checkpoint(pipeline, scope)
+    }
+    fn save_checkpoint(&mut self, pipeline: &str, scope: &str, position: &Position, run: i64) -> Result<()> {
+        lock(self.0).save_checkpoint(pipeline, scope, position, run)
+    }
+    fn clear_checkpoint(&mut self, pipeline: &str, scope: &str) -> Result<()> {
+        lock(self.0).clear_checkpoint(pipeline, scope)
+    }
+    fn dead_letter(&mut self, letter: &DeadLetter) -> Result<()> {
+        lock(self.0).dead_letter(letter)
+    }
+    fn stream_columns(&mut self, pipeline: &str, scope: &str) -> Result<Option<Vec<String>>> {
+        lock(self.0).stream_columns(pipeline, scope)
+    }
+    fn save_stream_columns(&mut self, pipeline: &str, scope: &str, columns: &[String]) -> Result<()> {
+        lock(self.0).save_stream_columns(pipeline, scope, columns)
     }
 }
 
@@ -222,6 +271,12 @@ impl Engine<'_> {
                 b.scope()
             )));
         }
+        if p.parallelism > 1 && !self.destination.capabilities().parallel_apply {
+            return Err(Error::config(format!(
+                "parallelism {}: this destination applies one stream at a time; set parallelism: 1",
+                p.parallelism
+            )));
+        }
         let (transforms, dest) = outputs(p, &bindings)?;
         self.out = Arc::new(Output {
             transforms,
@@ -245,39 +300,148 @@ impl Engine<'_> {
             });
             return res;
         }
+        if p.parallelism > 1 && bindings.len() > 1 {
+            return self.run_parallel(run, &bindings, opts, retries, outcomes);
+        }
         for b in &bindings {
-            let log = self.log.with("stream", b.scope());
-            let mut stats = RunStats {
-                retries,
-                ..Default::default()
-            };
-            retries = 0;
-            let res = self.check_columns(b, opts, &log).and_then(|columns| {
-                self.sync_stream(run, b, opts, &log, &mut stats)?;
-                self.save_columns(b, columns)
-            });
-            if let Err(e) = &res {
-                log.error(
-                    "stream failed",
-                    &[("error", e.to_string().into()), ("kind", e.kind.as_str().into())],
-                );
-            } else {
-                log.info(
-                    "stream synchronized",
-                    &[
-                        ("records_read", stats.records_read.into()),
-                        ("upserted", stats.upserted.into()),
-                        ("deleted", stats.deleted.into()),
-                    ],
-                );
-            }
-            outcomes.push(StreamOutcome {
-                stream: b.scope().to_string(),
-                stats,
-                error: res.err().map(|e| e.to_string()),
-            });
+            outcomes.push(self.stream_job(run, b, opts, std::mem::take(&mut retries), false));
         }
         Ok(())
+    }
+
+    /// Up to `parallelism` workers take streams in configuration order, each with its own source and destination
+    /// sessions; the run's state store is shared. A stream's batches stay in order within its worker, so every
+    /// per-stream guarantee holds unchanged. A worker that cannot start stops the others from taking new streams.
+    fn run_parallel(
+        &mut self,
+        run: i64,
+        bindings: &[StreamBinding],
+        opts: RunOptions,
+        retries: u64,
+        outcomes: &mut Vec<StreamOutcome>,
+    ) -> Result<()> {
+        let p = self.pipeline;
+        let factory = self
+            .workers
+            .ok_or_else(|| Error::config("parallelism above 1 needs a connector factory (Engine::with_workers)"))?;
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let done = Mutex::new(Vec::new());
+        let failure = Mutex::new(None::<Error>);
+        let state = Mutex::new(&mut *self.state);
+        let (log, out) = (self.log.clone(), Arc::clone(&self.out));
+        std::thread::scope(|sc| {
+            for w in 0..p.parallelism.min(bindings.len()) {
+                let (log, out) = (log.with("worker", w as u64), Arc::clone(&out));
+                let (state, next, stop, done, failure) = (&state, &next, &stop, &done, &failure);
+                sc.spawn(move || {
+                    let setup = factory().and_then(|(src, mut dst)| {
+                        let mut r = 0;
+                        retry(&p.retry, &log, "prepare", &mut r, |_| {
+                            dst.prepare(&p.name, &out.bindings)
+                        })?;
+                        Ok((src, dst))
+                    });
+                    let (mut src, mut dst) = match setup {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            stop.store(true, AtomicOrdering::SeqCst);
+                            lock(failure).get_or_insert(e.context(format!("worker {w}")));
+                            return;
+                        }
+                    };
+                    let mut shared = SharedState(state);
+                    let mut worker = Engine {
+                        pipeline: p,
+                        source: &mut *src,
+                        destination: &mut *dst,
+                        state: &mut shared,
+                        log,
+                        out,
+                        workers: None,
+                    };
+                    while !stop.load(AtomicOrdering::SeqCst) {
+                        let i = next.fetch_add(1, AtomicOrdering::SeqCst);
+                        let Some(b) = bindings.get(i) else { break };
+                        let o = worker.stream_job(run, b, opts, 0, true);
+                        lock(done).push((i, o));
+                    }
+                });
+            }
+        });
+        let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+        done.sort_by_key(|(i, _)| *i);
+        let first = outcomes.len();
+        outcomes.extend(done.into_iter().map(|(_, o)| o));
+        if let Some(o) = outcomes.get_mut(first) {
+            o.stats.retries += retries;
+        }
+        match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// One stream: (for a worker, whose source has not seen it yet) discovery, the stream lock where the
+    /// destination has them, the schema-change check, the sync, then the column record.
+    fn stream_job(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        opts: RunOptions,
+        retries: u64,
+        rediscover: bool,
+    ) -> StreamOutcome {
+        let p = self.pipeline;
+        let log = self.log.with("stream", b.scope());
+        let mut stats = RunStats {
+            retries,
+            ..Default::default()
+        };
+        let res = (|| -> Result<()> {
+            if rediscover {
+                let schema = retry(&p.retry, &log, "discover", &mut stats.retries, |_| {
+                    self.source.discover(&b.config, p.mode)
+                })
+                .map_err(|e| e.context(format!("stream {}", b.config.source)))?;
+                if schema != b.schema {
+                    return Err(Error::schema(format!(
+                        "stream {}: the source table changed while the run was starting",
+                        b.scope()
+                    ))
+                    .with_hint("run again"));
+                }
+            }
+            if self.destination.capabilities().parallel_apply {
+                let name = format!("{}:{}", p.name, b.scope());
+                retry(&p.retry, &log, "lock", &mut stats.retries, |_| {
+                    self.destination.lock(&name)
+                })?;
+            }
+            let columns = self.check_columns(b, opts, &log)?;
+            self.sync_stream(run, b, opts, &log, &mut stats)?;
+            self.save_columns(b, columns)
+        })();
+        if let Err(e) = &res {
+            log.error(
+                "stream failed",
+                &[("error", e.to_string().into()), ("kind", e.kind.as_str().into())],
+            );
+        } else {
+            log.info(
+                "stream synchronized",
+                &[
+                    ("records_read", stats.records_read.into()),
+                    ("upserted", stats.upserted.into()),
+                    ("deleted", stats.deleted.into()),
+                ],
+            );
+        }
+        StreamOutcome {
+            stream: b.scope().to_string(),
+            stats,
+            error: res.err().map(|e| e.to_string()),
+        }
     }
 
     /// Schema changes: incremental and cdc modes only copy rows that change, so a column that is new (or changed
@@ -984,6 +1148,7 @@ mod tests {
                 idempotent: true,
                 exclusive_lock: true,
                 conflict_detection: false,
+                parallel_apply: false,
             }
         }
         fn lock(&mut self, _: &str) -> Result<()> {

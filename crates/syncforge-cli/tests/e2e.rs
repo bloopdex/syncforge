@@ -1180,3 +1180,115 @@ fn unrepairable_changes_are_refused_until_resync() {
     ok(&syncforge(&c, &["run", "--resync"], None));
     ok(&syncforge(&c, &["run"], None));
 }
+
+/// v3: streams synchronized concurrently converge like sequential ones, survive a crash, and every stream is
+/// fenced by its own lock, so a second runner (or a stale session) can never write a stream a worker is writing.
+#[test]
+fn parallel_streams_converge_and_are_fenced_per_stream() {
+    let Some(env) = Env::new() else { return };
+    seed_cdc(&env, 600);
+    for db in ["src", "dst"] {
+        env.pg.exec(db, "CREATE TABLE orders2 (LIKE orders INCLUDING ALL);");
+    }
+    env.pg
+        .exec("src", "INSERT INTO orders2 SELECT * FROM orders WHERE id % 2 = 0;");
+    let streams = "      - { source: public.orders, delete_missing: true }
+      - source: public.lines
+      - source: public.orders2
+";
+    let full =
+        |par: u32| full_cfg(&format!("    parallelism: {par}\n")).replace("      - source: public.orders\n", streams);
+    let c = env.config(&full(3));
+    let o = syncforge(&c, &["run"], None);
+    ok(&o);
+    assert!(stderr(&o).contains("worker=2"), "three workers ran: {}", stderr(&o));
+    for t in ["orders", "lines", "orders2"] {
+        env.assert_equal(t);
+    }
+
+    // A crash in the middle of concurrent batches, while the source changes; the next run converges.
+    env.pg
+        .exec("dst", "TRUNCATE orders, lines, orders2; DROP SCHEMA syncforge CASCADE;");
+    let _ = std::fs::remove_file(env.state());
+    let o = syncforge(&c, &["run"], Some("before_commit:exit:7"));
+    assert_eq!(o.status.code(), Some(CRASH), "{}", stderr(&o));
+    env.pg.exec(
+        "src",
+        "DELETE FROM orders WHERE id % 10 = 0; UPDATE lines SET qty = qty + 1 WHERE n = 2;",
+    );
+    // The resumed copy finishes the interrupted one; rows changed behind its position converge on the next run.
+    ok(&syncforge(&c, &["run"], None));
+    ok(&syncforge(&c, &["run"], None));
+    for t in ["orders", "lines", "orders2"] {
+        env.assert_equal(t);
+    }
+
+    // Fencing: another session holds the lock of one stream. With or without parallelism, that stream is
+    // refused and the others still synchronize.
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET total = total + 1; UPDATE orders2 SET total = total + 1;",
+    );
+    let mut holder = env.pg.client("dst");
+    holder
+        .execute(
+            "SELECT pg_advisory_lock(1600082758, hashtext('orders:public.lines'))",
+            &[],
+        )
+        .unwrap();
+    for par in [3, 1] {
+        let c = env.config(&full(par));
+        let o = syncforge(&c, &["--json", "run"], None);
+        assert_eq!(o.status.code(), Some(1), "parallelism {par}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("another SyncForge run is writing stream public.lines of pipeline orders"),
+            "parallelism {par}: {}",
+            stderr(&o)
+        );
+        env.assert_equal("orders");
+        env.assert_equal("orders2");
+    }
+    drop(holder);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    ok(&syncforge(&env.config(&full(3)), &["run"], None));
+    env.assert_equal("lines");
+
+    // Incremental mode, concurrently.
+    let incr = incr_cfg(0)
+        .replace("    batch_size: 100\n", "    batch_size: 100\n    parallelism: 2\n")
+        .replace(
+            "      - { source: public.orders,",
+            "      - { source: public.orders2, cursor: updated_at, lookback_secs: 0, soft_delete_column: deleted_at }\n      - { source: public.orders,",
+        )
+        .replace("name: orders", "name: incr");
+    let c = env.config(&incr);
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET status = 'x', updated_at = now() WHERE id < 50;
+         UPDATE orders2 SET status = 'y', updated_at = now() WHERE id < 50;",
+    );
+    ok(&syncforge(&c, &["run"], None));
+    env.assert_equal("orders");
+    env.assert_equal("orders2");
+
+    // A destination that applies one stream at a time refuses parallelism instead of pretending.
+    let c = env.config(
+        &full(2)
+            .replace(
+                "destination: { kind: postgres, url: \"DST_URL\", tls: disable }",
+                "destination: { kind: sqlite, path: p.db }",
+            )
+            .replace(
+                streams,
+                "      - source: public.orders\n      - source: public.orders2\n",
+            ),
+    );
+    let o = syncforge(&c, &["run"], None);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(
+        stderr(&o).contains("this destination applies one stream at a time"),
+        "{}",
+        stderr(&o)
+    );
+}
