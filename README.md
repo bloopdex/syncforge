@@ -129,9 +129,10 @@ machine. The [benchmarks](docs/benchmarks.md) explain how to measure your own.
 
 ## Status
 
-v1 is the first stable release: PostgreSQL source, PostgreSQL and SQLite destinations, full and incremental modes.
-The roadmap (CDC, transforms, conflict policies, parallelism, bidirectional sync) is in [CHANGELOG.md](CHANGELOG.md)
-and the [project tracker](docs/project/PROGRESS.md).
+4.0.0 completes the planned roadmap: full, incremental and CDC modes, transforms, conflict policies, concurrent
+streams, bidirectional PostgreSQL sync, a management API and a library API that is stable through 4.x. SyncForge
+is now in maintenance. Changes are in [CHANGELOG.md](CHANGELOG.md), the engineering record in the
+[project tracker](docs/project/PROGRESS.md) and the [completion handoff](docs/project/HANDOFF.md).
 
 ## Contributing and license
 
