@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/syncforge-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/bloopdex/syncforge"
+authors = ["Mohammed Rami Benhamida"]
+
+[workspace.dependencies]
+syncforge-core = { path = "crates/syncforge-core" }
+syncforge-state = { path = "crates/syncforge-state" }
+syncforge-postgres = { path = "crates/syncforge-postgres" }
+syncforge-sqlite = { path = "crates/syncforge-sqlite" }
+syncforge-testkit = { path = "crates/syncforge-testkit" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Lab-proven (Vaultline ADR-010): duplicate YAML keys rejected, line/column spans in errors.
+noyalib = "=0.0.53"
+blake3 = "1"
+postgres = "0.19"
+rusqlite = { version = "0.44", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+tempfile = "3"
+# TLS with the ring provider (aws-lc needs cmake and nasm on Windows) — same choice as Weftcheck.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+rustls-native-certs = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

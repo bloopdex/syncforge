@@ -1,0 +1,537 @@
+//! The executor: checkpoint protocol, recovery, retries and invalid-record isolation (docs/architecture.md §4).
+//!
+//! Per batch: read (no source side effect) → apply data + checkpoint in the destination (atomic when the
+//! destination is transactional) → mirror the checkpoint in the state store. A crash between any two steps
+//! leaves the destination's checkpoint describing exactly the data it holds; the next run resumes from it.
+
+use crate::config::{Mode, OnInvalid, PipelineConfig, RetryPolicy};
+use crate::connector::{ApplyStats, Destination, Position, Source, StreamBinding};
+use crate::log::Logger;
+use crate::model::{Change, Key, Op, value_from_json};
+use crate::reconcile::OrderedScan;
+use crate::state::{DeadLetter, RunStats, RunStatus, StateStore};
+use crate::{Error, ErrorKind, Result, failpoint};
+use serde_json::json;
+use std::cmp::Ordering;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunOptions {
+    /// Forget every checkpoint of the pipeline and synchronize from the beginning.
+    pub resync: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamOutcome {
+    pub stream: String,
+    pub stats: RunStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunReport {
+    pub run: i64,
+    pub pipeline: String,
+    pub status: RunStatus,
+    pub stats: RunStats,
+    pub streams: Vec<StreamOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
+pub struct Engine<'a> {
+    pub pipeline: &'a PipelineConfig,
+    pub source: &'a mut dyn Source,
+    pub destination: &'a mut dyn Destination,
+    pub state: &'a mut dyn StateStore,
+    pub log: Logger,
+}
+
+/// Runs `op` with capped exponential backoff while it fails transiently.
+pub fn retry<T>(
+    policy: &RetryPolicy,
+    log: &Logger,
+    what: &str,
+    retries: &mut u64,
+    mut op: impl FnMut(u32) -> Result<T>,
+) -> Result<T> {
+    let mut attempt = 1;
+    let mut backoff = policy.initial_backoff;
+    loop {
+        match op(attempt) {
+            Err(e) if e.is_transient() && attempt < policy.max_attempts => {
+                *retries += 1;
+                let wait = jitter(backoff);
+                log.warn(
+                    "transient failure, retrying",
+                    &[
+                        ("operation", what.into()),
+                        ("attempt", attempt.into()),
+                        ("wait_ms", (wait.as_millis() as u64).into()),
+                        ("error", e.to_string().into()),
+                    ],
+                );
+                std::thread::sleep(wait);
+                backoff = (backoff * 2).min(policy.max_backoff);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Full jitter in [backoff/2, backoff], seeded from the clock (no RNG dependency; quality is irrelevant here).
+fn jitter(d: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.subsec_nanos())
+        .unwrap_or(0) as u64;
+    let half = d.as_millis() as u64 / 2;
+    Duration::from_millis(half + if half == 0 { 0 } else { nanos % (half + 1) })
+}
+
+impl Engine<'_> {
+    pub fn run(&mut self, opts: RunOptions) -> Result<RunReport> {
+        let started = Instant::now();
+        let name = self.pipeline.name.clone();
+        let run = self.state.start_run(&name, self.pipeline.mode.as_str())?;
+        self.log = self.log.with("pipeline", name.as_str()).with("run", run);
+        self.log.info(
+            "run started",
+            &[
+                ("mode", self.pipeline.mode.as_str().into()),
+                ("source", self.pipeline.source.describe().into()),
+                ("destination", self.pipeline.destination.describe().into()),
+            ],
+        );
+        let mut streams = Vec::new();
+        let result = self.run_inner(run, opts, &mut streams);
+        let mut stats = RunStats::default();
+        for s in &streams {
+            stats.add(&s.stats);
+        }
+        let failed_streams: Vec<_> = streams.iter().filter(|s| s.error.is_some()).map(|s| s.stream.clone()).collect();
+        let error = match (&result, failed_streams.is_empty()) {
+            (Err(e), _) => Some(e.to_string()),
+            (Ok(()), false) => Some(format!("stream(s) failed: {}", failed_streams.join(", "))),
+            (Ok(()), true) => None,
+        };
+        let status = if error.is_some() {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        };
+        self.state.finish_run(run, status, &stats, error.as_deref())?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        self.log.info(
+            "run finished",
+            &[
+                ("status", status.as_str().into()),
+                ("records_read", stats.records_read.into()),
+                ("upserted", stats.upserted.into()),
+                ("deleted", stats.deleted.into()),
+                ("dead_lettered", stats.dead_lettered.into()),
+                ("retries", stats.retries.into()),
+                ("duration_ms", duration_ms.into()),
+            ],
+        );
+        Ok(RunReport {
+            run,
+            pipeline: name,
+            status,
+            stats,
+            streams,
+            error,
+            duration_ms,
+        })
+    }
+
+    fn run_inner(&mut self, run: i64, opts: RunOptions, outcomes: &mut Vec<StreamOutcome>) -> Result<()> {
+        let p = self.pipeline;
+        let mut retries = 0;
+        retry(&p.retry, &self.log, "lock", &mut retries, |_| self.destination.lock(&p.name))?;
+        let mut bindings = Vec::new();
+        for (index, sc) in p.streams.iter().enumerate() {
+            let schema = retry(&p.retry, &self.log, "discover", &mut retries, |_| self.source.discover(sc, p.mode))
+                .map_err(|e| e.context(format!("stream {}", sc.source)))?;
+            bindings.push(StreamBinding {
+                index,
+                config: sc.clone(),
+                schema,
+            });
+        }
+        retry(&p.retry, &self.log, "prepare", &mut retries, |_| {
+            self.destination.prepare(&p.name, &bindings)
+        })?;
+        for b in &bindings {
+            let log = self.log.with("stream", b.scope());
+            let mut stats = RunStats {
+                retries,
+                ..Default::default()
+            };
+            retries = 0;
+            let res = self.sync_stream(run, b, opts, &log, &mut stats);
+            if let Err(e) = &res {
+                log.error(
+                    "stream failed",
+                    &[
+                        ("error", e.to_string().into()),
+                        ("kind", e.kind.as_str().into()),
+                    ],
+                );
+            } else {
+                log.info(
+                    "stream synchronized",
+                    &[
+                        ("records_read", stats.records_read.into()),
+                        ("upserted", stats.upserted.into()),
+                        ("deleted", stats.deleted.into()),
+                    ],
+                );
+            }
+            outcomes.push(StreamOutcome {
+                stream: b.scope().to_string(),
+                stats,
+                error: res.err().map(|e| e.to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Decides where a stream resumes. For a transactional destination its checkpoint is the truth; the state
+    /// store is repaired from it. A destination that lost its checkpoint is never silently resynchronized.
+    fn resolve_checkpoint(
+        &mut self,
+        b: &StreamBinding,
+        opts: RunOptions,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<Option<Position>> {
+        let p = self.pipeline;
+        let scope = b.scope();
+        if opts.resync {
+            retry(&p.retry, log, "clear checkpoint", &mut stats.retries, |_| {
+                self.destination.clear_checkpoint(&p.name, scope)
+            })?;
+            self.state.clear_checkpoint(&p.name, scope)?;
+            log.info("checkpoint cleared for resynchronization", &[]);
+            return Ok(None);
+        }
+        let from_state = self.state.checkpoint(&p.name, scope)?;
+        if !self.destination.capabilities().transactional {
+            return Ok(from_state);
+        }
+        let from_dest = retry(&p.retry, log, "read checkpoint", &mut stats.retries, |_| {
+            self.destination.read_checkpoint(&p.name, scope)
+        })?;
+        match (from_dest, from_state) {
+            (Some(d), s) => {
+                if s.as_ref() != Some(&d) {
+                    stats.recovered_checkpoints += 1;
+                    log.warn(
+                        "state store checkpoint differs from the destination's; using the destination's",
+                        &[("destination_checkpoint", d.0.clone())],
+                    );
+                    self.state.save_checkpoint(&p.name, scope, &d, 0)?;
+                }
+                Ok(Some(d))
+            }
+            (None, Some(_)) => Err(Error::state(format!(
+                "the destination has no checkpoint for stream {scope}, but the state store has one"
+            ))
+            .with_hint("the destination was reset or replaced; run with --resync to synchronize from the beginning")),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn sync_stream(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        opts: RunOptions,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<()> {
+        let stored = self.resolve_checkpoint(b, opts, log, stats)?;
+        match self.pipeline.mode {
+            Mode::Incremental => self.sync_incremental(run, b, stored, log, stats),
+            Mode::Full => self.sync_full(run, b, stored, log, stats),
+        }
+    }
+
+    fn sync_incremental(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        stored: Option<Position>,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<()> {
+        let p = self.pipeline;
+        let mut committed = stored.clone().unwrap_or_else(Position::start);
+        let mut pos = self.source.resume_position(b, p.mode, stored.as_ref())?;
+        loop {
+            let batch = retry(&p.retry, log, "read", &mut stats.retries, |_| {
+                self.source.read(b, p.mode, &pos, p.batch_size)
+            })?;
+            failpoint::hit("after_read")?;
+            if !batch.changes.is_empty() {
+                stats.records_read += batch.changes.len() as u64;
+                self.commit(run, b, &batch.changes, &committed, &batch.next, log, stats)?;
+                committed = batch.next.clone();
+            }
+            pos = batch.next;
+            if batch.exhausted {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Full mode: copy every row (keyset pages), then — when `delete_missing` — delete destination rows absent
+    /// from the source. The engine wraps the source position in a phase so an interrupted copy or sweep resumes
+    /// where it stopped and a completed one starts a new epoch.
+    fn sync_full(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        stored: Option<Position>,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<()> {
+        let p = self.pipeline;
+        let phase = stored.as_ref().and_then(|s| s.get("phase")).and_then(|v| v.as_str()).unwrap_or("");
+        let epoch = stored.as_ref().and_then(|s| s.get("epoch")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let (epoch, mut committed) = match (phase, &stored) {
+            ("copy" | "sweep", Some(s)) => (epoch, s.clone()),
+            ("complete", _) | ("", None) => (epoch + 1, Position(json!({"phase": "copy", "epoch": epoch + 1}))),
+            _ => {
+                return Err(Error::state(format!(
+                    "unrecognized full-mode checkpoint for stream {}",
+                    b.scope()
+                ))
+                .with_hint("run with --resync to start over"));
+            }
+        };
+        if phase != "sweep" {
+            let inner = committed.get("source").cloned().map(Position);
+            let mut pos = self.source.resume_position(b, p.mode, inner.as_ref())?;
+            loop {
+                let batch = retry(&p.retry, log, "read", &mut stats.retries, |_| {
+                    self.source.read(b, p.mode, &pos, p.batch_size)
+                })?;
+                failpoint::hit("after_read")?;
+                let next_phase = if batch.exhausted {
+                    if b.config.delete_missing {
+                        json!({"phase": "sweep", "epoch": epoch, "after": null})
+                    } else {
+                        json!({"phase": "complete", "epoch": epoch})
+                    }
+                } else {
+                    json!({"phase": "copy", "epoch": epoch, "source": batch.next.0})
+                };
+                let next = Position(next_phase);
+                stats.records_read += batch.changes.len() as u64;
+                self.commit(run, b, &batch.changes, &committed, &next, log, stats)?;
+                committed = next;
+                pos = batch.next;
+                if batch.exhausted {
+                    break;
+                }
+            }
+        }
+        if committed.get("phase").and_then(|v| v.as_str()) == Some("sweep") {
+            self.sweep(run, b, &mut committed, epoch, log, stats)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes destination rows whose keys no longer exist at the source, page by page in key order. Each page's
+    /// deletes commit with the sweep position, so an interrupted sweep resumes after the last committed page.
+    fn sweep(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        committed: &mut Position,
+        epoch: u64,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<()> {
+        let p = self.pipeline;
+        let mut after = match committed.get("after") {
+            Some(serde_json::Value::Array(vals)) => Some(key_from_json(b, vals)?),
+            _ => None,
+        };
+        let page = p.batch_size;
+        loop {
+            let dest_page = retry(&p.retry, log, "scan destination", &mut stats.retries, |_| {
+                self.destination.scan(b, after.as_ref(), page)
+            })?;
+            let last_page = dest_page.len() < page;
+            let Some(hi) = dest_page.last().map(|r| r.key(&b.schema)) else {
+                let done = Position(json!({"phase": "complete", "epoch": epoch}));
+                self.commit(run, b, &[], committed, &done, log, stats)?;
+                *committed = done;
+                return Ok(());
+            };
+            // Source keys in (after, hi], merged against the destination page.
+            let mut missing = Vec::new();
+            {
+                let source = &mut *self.source;
+                let mut retries = 0;
+                let mut src = OrderedScan::new("source", b, page, after.clone(), |a, n| {
+                    retry(&p.retry, log, "scan source", &mut retries, |_| source.scan(b, a, n))
+                });
+                for row in &dest_page {
+                    let k = row.key(&b.schema);
+                    loop {
+                        match src.peek()? {
+                            Some(s) if s.key(&b.schema).cmp_canonical(&k) == Ordering::Less => {
+                                src.next_record()?;
+                            }
+                            Some(s) if s.key(&b.schema).cmp_canonical(&k) == Ordering::Equal => break,
+                            _ => {
+                                missing.push(Change {
+                                    stream: b.index,
+                                    op: Op::Delete,
+                                    record: row.clone(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(src);
+                stats.retries += retries;
+            }
+            let next = if last_page {
+                Position(json!({"phase": "complete", "epoch": epoch}))
+            } else {
+                Position(json!({"phase": "sweep", "epoch": epoch, "after": hi.to_json()}))
+            };
+            if !missing.is_empty() {
+                log.info("deleting rows missing at the source", &[("rows", missing.len().into())]);
+            }
+            self.commit(run, b, &missing, committed, &next, log, stats)?;
+            *committed = next;
+            if last_page {
+                return Ok(());
+            }
+            after = Some(hi);
+        }
+    }
+
+    /// Applies one batch and advances the checkpoint, isolating invalid records when the policy allows.
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        changes: &[Change],
+        prev: &Position,
+        next: &Position,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<()> {
+        let applied = self.apply_isolating(run, b, changes, prev, next, log, stats)?;
+        stats.upserted += applied.upserted;
+        stats.deleted += applied.deleted;
+        stats.batches += 1;
+        failpoint::hit("after_apply")?;
+        // The destination holds the truth for transactional destinations; a failure here is repaired next run.
+        self.state.save_checkpoint(&self.pipeline.name, b.scope(), next, run)?;
+        failpoint::hit("after_state")?;
+        log.debug(
+            "batch committed",
+            &[("changes", changes.len().into()), ("checkpoint", next.0.clone())],
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_isolating(
+        &mut self,
+        run: i64,
+        b: &StreamBinding,
+        changes: &[Change],
+        prev: &Position,
+        next: &Position,
+        log: &Logger,
+        stats: &mut RunStats,
+    ) -> Result<ApplyStats> {
+        let p = self.pipeline;
+        let transactional = self.destination.capabilities().transactional;
+        let result = retry(&p.retry, log, "apply", &mut stats.retries, |attempt| {
+            // A transient failure during COMMIT leaves the outcome unknown. The destination's checkpoint says
+            // whether the batch landed; re-applying would still be harmless (upserts), but not re-counted.
+            if attempt > 1 && transactional && next != prev {
+                let current = self.destination.read_checkpoint(&p.name, b.scope())?;
+                if current.as_ref() == Some(next) {
+                    log.warn("batch had committed before the failure; not re-applied", &[]);
+                    return Ok(ApplyStats::default());
+                }
+            }
+            failpoint::hit("before_apply")?;
+            self.destination.apply(&p.name, b.scope(), b, changes, next)
+        });
+        match result {
+            Err(e) if e.kind == ErrorKind::InvalidRecord && p.on_invalid == OnInvalid::DeadLetter => {
+                if changes.len() <= 1 {
+                    if let Some(c) = changes.first() {
+                        let key = c.record.key(&b.schema);
+                        log.warn(
+                            "record dead-lettered",
+                            &[("key", key.display_safe().into()), ("reason", e.message.clone().into())],
+                        );
+                        self.state.dead_letter(&DeadLetter {
+                            run,
+                            pipeline: p.name.clone(),
+                            stream: b.scope().to_string(),
+                            key: key.to_json().to_string(),
+                            reason: e.message.clone(),
+                        })?;
+                        stats.dead_lettered += 1;
+                    }
+                    // Advance past the rejected record.
+                    return retry(&p.retry, log, "apply", &mut stats.retries, |_| {
+                        self.destination.apply(&p.name, b.scope(), b, &[], next)
+                    });
+                }
+                // Bisect: the left half lands without advancing the checkpoint (a replay is idempotent), the right
+                // half carries the batch's checkpoint.
+                let mid = changes.len() / 2;
+                let l = self.apply_isolating(run, b, &changes[..mid], prev, prev, log, stats)?;
+                let r = self.apply_isolating(run, b, &changes[mid..], prev, next, log, stats)?;
+                Ok(ApplyStats {
+                    upserted: l.upserted + r.upserted,
+                    deleted: l.deleted + r.deleted,
+                })
+            }
+            Err(e) if e.kind == ErrorKind::InvalidRecord => Err(e.with_hint(
+                "fix the source record, or set on_invalid: dead_letter to skip invalid records and record them",
+            )),
+            other => other,
+        }
+    }
+}
+
+fn key_from_json(b: &StreamBinding, vals: &[serde_json::Value]) -> Result<Key> {
+    if vals.len() != b.schema.key.len() {
+        return Err(Error::state(format!("checkpoint key of {} has the wrong arity", b.scope())));
+    }
+    vals.iter()
+        .zip(&b.schema.key)
+        .map(|(v, &i)| value_from_json(v, &b.schema.columns[i].ty))
+        .collect::<Result<Vec<_>>>()
+        .map(Key)
+}
+
+/// Decodes a key stored by a connector in its position (`[v1, v2, …]`).
+pub fn key_from_position(b: &StreamBinding, v: Option<&serde_json::Value>) -> Result<Option<Key>> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(vals)) => key_from_json(b, vals).map(Some),
+        Some(_) => Err(Error::state(format!("malformed checkpoint key for {}", b.scope()))),
+    }
+}

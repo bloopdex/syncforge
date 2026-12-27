@@ -1,0 +1,23 @@
+[package]
+name = "syncforge-core"
+description = "SyncForge synchronization engine: canonical model, connector contract, checkpoint protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+noyalib.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+# SyncForge — Roadmap & Progress Tracker (resume point)
+
+Read this first when resuming. Update it at every milestone. Never record a result that was not observed.
+
+## Environment facts
+- Repo: `A:\BloopLab\SyncForge` (git, branch `main`). GitHub account `bloopdex` (gh authenticated, ssh).
+- PostgreSQL 18.7 portable binaries: `A:\BloopLab\tools\postgresql-18.7.0-x86_64-pc-windows-msvc\bin`
+  (tests use `SYNCFORGE_PG_BIN`; CI sets `SYNCFORGE_REQUIRE_PG=1`).
+- Rust 1.99.1 stable. No Docker, Go, Java or Python locally.
+- Logseq graph: `S:\Logseq\pages`. Source of Truth: `A:\BloopLab\BloopLab-SOURCE-OF-TRUTH.md` (v1.0.44 at start;
+  the copy in `S:\Logseq` is an older 1.0.37 snapshot — not edited).
+- `BloopLab-Project-Lifecycle.md` does not exist anywhere in the workspace; SOT §15 is the lifecycle contract.
+
+## Version roadmap
+| Version | Scope | Status |
+|---|---|---|
+| v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | in progress |
+| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, dead letters, schema evolution policy, HTTP destination, connector contract test suite, doctor | planned |
+| v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | planned |
+| v4.0.0 | Bidirectional PG↔PG (origins + commit timestamps), conflict extensibility, management REST API, stable library API, config v2 + migration, packaging | planned |
+
+## Log
+- 2026-12-27: Phase 0 research + probes done (docs/research/phase-0-research.md). Architecture drafted.
