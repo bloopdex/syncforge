@@ -21,6 +21,7 @@ pub struct PgSource {
 struct SourceTable {
     info: TableInfo,
     cursor: Option<Column>,
+    /// SQL predicate over alias `t` that is true for soft-deleted rows.
     soft_delete: Option<String>,
     rewind_secs: u64,
 }
@@ -45,8 +46,8 @@ impl PgSource {
         if let Some(c) = &t.cursor {
             cols.push(text_expr("t", &c.name));
         }
-        if let Some(sd) = &t.soft_delete {
-            cols.push(format!("(t.{} IS NOT NULL)", quote_ident(sd)));
+        if let Some(predicate) = &t.soft_delete {
+            cols.push(predicate.clone());
         }
         cols.join(", ")
     }
@@ -180,18 +181,22 @@ impl Source for PgSource {
             };
             cursor = Some(c);
         }
-        if let Some(sd) = &sc.soft_delete_column
-            && info.column(sd).is_none()
-        {
-            return Err(Error::schema(format!("{at}: soft_delete_column {sd} does not exist")));
-        }
+        // The predicate that marks a row deleted: a boolean flag when true, any other column when set.
+        let soft_delete = match &sc.soft_delete_column {
+            None => None,
+            Some(sd) => match info.column(sd) {
+                None => return Err(Error::schema(format!("{at}: soft_delete_column {sd} does not exist"))),
+                Some(c) if c.column.ty == LogicalType::Bool => Some(format!("(t.{} IS TRUE)", quote_ident(sd))),
+                Some(_) => Some(format!("(t.{} IS NOT NULL)", quote_ident(sd))),
+            },
+        };
         let schema = Schema { columns, key };
         self.tables.insert(
             sc.destination.clone(),
             SourceTable {
                 info,
                 cursor,
-                soft_delete: sc.soft_delete_column.clone(),
+                soft_delete,
                 rewind_secs,
             },
         );

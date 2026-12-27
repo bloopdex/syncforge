@@ -345,3 +345,26 @@ fn enum_and_char_keys_page_and_scan() {
         );
     }
 }
+
+/// A boolean soft-delete flag deletes only rows where it is true; `false` and `NULL` are live rows (D6).
+#[test]
+fn boolean_soft_delete_flag_deletes_only_true_rows() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.exec(
+        "postgres",
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, is_deleted bool);
+         INSERT INTO t VALUES (1, 1, false), (2, 2, true), (3, 3, NULL);",
+    );
+    let mut src = PgSource::new(ep(&pg, "postgres"));
+    let mut sc = stream("t");
+    sc.cursor = Some("v".into());
+    sc.soft_delete_column = Some("is_deleted".into());
+    let b = bind(&mut src, sc, Mode::Incremental);
+    let batch = src.read(&b, Mode::Incremental, &Position::start(), 10).unwrap();
+    let ops: Vec<(i64, Op)> = batch
+        .changes
+        .iter()
+        .map(|c| (c.record.values[0].to_text().unwrap().parse().unwrap(), c.op))
+        .collect();
+    assert_eq!(ops, vec![(1, Op::Upsert), (2, Op::Delete), (3, Op::Upsert)]);
+}
