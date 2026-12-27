@@ -107,6 +107,7 @@ More examples, including incremental sync and SQLite destinations, are in [`exam
 | [Testing](docs/testing.md) | The test suite and the 22 failure scenarios |
 | [Benchmarks](docs/benchmarks.md) | Measured throughput and how to reproduce it |
 | [Architecture](docs/architecture.md) | How it works inside |
+| [Library and connectors](docs/sdk.md) | Embedding the engine, writing a connector, the contract suite |
 | [Decisions](docs/adr) | Architecture decision records |
 
 ## Performance

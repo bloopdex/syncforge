@@ -4,6 +4,7 @@
 pub mod config;
 pub mod conflict;
 pub mod connector;
+pub mod contract;
 pub mod engine;
 mod error;
 pub mod failpoint;

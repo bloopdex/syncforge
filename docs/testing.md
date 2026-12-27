@@ -80,6 +80,7 @@ Other behavior with dedicated tests:
 - Boolean soft deletes: `boolean_soft_delete_flag_deletes_only_true_rows`.
 - Transforms (filter, mask, rename) in every mode, with reconcile and a changed transform: `transforms_filter_mask_and_rename_in_every_mode`.
 - Diagnostics (`doctor`): cursor index warning, CDC settings, slot and publication health, lost destination checkpoint: `doctor_reports_source_destination_and_checkpoint_health`.
+- Destination contract suite (`syncforge_core::contract`), run against PostgreSQL and SQLite: `postgres_destination_meets_the_contract`, `sqlite_destination_meets_the_contract`.
 
 ## Tested environments
 

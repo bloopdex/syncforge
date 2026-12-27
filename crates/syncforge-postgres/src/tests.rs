@@ -592,3 +592,33 @@ fn cdc_refuses_what_the_log_cannot_carry() {
     let e = src.cdc_start(&cfg, &bindings, true).unwrap_err();
     assert!(e.message.contains("filters rows"), "{e}");
 }
+
+struct PgFixture<'a> {
+    pg: &'a PgCluster,
+}
+
+impl syncforge_core::contract::DestinationFixture for PgFixture<'_> {
+    fn destination(&mut self) -> Box<dyn Destination> {
+        Box::new(PgDestination::new(ep(self.pg, "contract")))
+    }
+    fn create_table(&mut self, name: &str) {
+        self.pg.exec(
+            "contract",
+            &format!("CREATE TABLE {name} (id bigint PRIMARY KEY, v text NOT NULL, w text)"),
+        );
+    }
+    fn edit_row(&mut self, table: &str, id: i64, v: Option<&str>) {
+        let sql = match v {
+            Some(v) => format!("UPDATE {table} SET v = {} WHERE id = {id}", quote_literal(v)),
+            None => format!("DELETE FROM {table} WHERE id = {id}"),
+        };
+        self.pg.exec("contract", &sql);
+    }
+}
+
+#[test]
+fn postgres_destination_meets_the_contract() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("contract");
+    syncforge_core::contract::destination_suite(&mut PgFixture { pg: &pg });
+}

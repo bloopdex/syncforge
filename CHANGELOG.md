@@ -23,6 +23,8 @@ options, exit codes, `--json` output fields) are the public interface.
   silently (ADR-009). New bookkeeping table `syncforge.row_hashes` / `_syncforge_row_hashes`.
 - `syncforge doctor`: checks a pipeline without synchronizing (tables, privileges, cursor indexes, CDC settings,
   slot lag and status, checkpoints) and exits 1 on any failing check. `Source::diagnose` (default: no findings).
+- Destination contract suite (`syncforge_core::contract::destination_suite`) for connector authors, run against both
+  built-in destinations; library and connector guide (docs/sdk.md) with a compiled embedding example.
 - Benchmarks for CDC and conflict detection (`conflicts`, `cdc` scenarios).
 
 ### Changed

@@ -296,3 +296,38 @@ fn destination_edits_to_tracked_rows_are_conflicts() {
     d.clear_checkpoint("p", "t").unwrap();
     d.apply("p", "t", bs, &[row(2, "b4")], &pos(1)).unwrap();
 }
+
+struct SqliteFixture {
+    path: std::path::PathBuf,
+}
+
+impl syncforge_core::contract::DestinationFixture for SqliteFixture {
+    fn destination(&mut self) -> Box<dyn Destination> {
+        Box::new(SqliteDestination::new(&ep(&self.path)).unwrap())
+    }
+    fn create_table(&mut self, name: &str) {
+        Connection::open(&self.path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, v TEXT NOT NULL, w TEXT)"
+            ))
+            .unwrap();
+    }
+    fn edit_row(&mut self, table: &str, id: i64, v: Option<&str>) {
+        let c = Connection::open(&self.path).unwrap();
+        match v {
+            Some(v) => c.execute(
+                &format!("UPDATE {table} SET v = ?1 WHERE id = ?2"),
+                rusqlite::params![v, id],
+            ),
+            None => c.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id]),
+        }
+        .unwrap();
+    }
+}
+
+#[test]
+fn sqlite_destination_meets_the_contract() {
+    let (_d, path) = setup("");
+    syncforge_core::contract::destination_suite(&mut SqliteFixture { path });
+}
