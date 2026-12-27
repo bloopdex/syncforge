@@ -245,6 +245,24 @@ fn invalid_values_are_record_errors_and_roll_back_the_batch() {
         None,
         "the checkpoint did not advance"
     );
+    // PostgreSQL quotes the rejected value in this message (`invalid input value for enum …: "…"`).
+    pg.exec(
+        "postgres",
+        "CREATE TYPE level AS ENUM ('low'); CREATE TABLE s2 (id int PRIMARY KEY, v text);
+         INSERT INTO s2 VALUES (1, 'top-secret-value'); CREATE TABLE d2 (id int PRIMARY KEY, v level);",
+    );
+    let mut sc = stream("s2");
+    sc.destination = "d2".into();
+    let b = bind(&mut src, sc, Mode::Full);
+    d.prepare("p", std::slice::from_ref(&b)).unwrap();
+    let batch = src.read(&b, Mode::Full, &Position::start(), 10).unwrap();
+    let e = d.apply("p", "d2", &b, &batch.changes, &batch.next).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidRecord, "{e}");
+    assert!(
+        !e.message.contains("top-secret-value") && e.message.contains("\"…\""),
+        "{e}"
+    );
+    assert!(e.message.contains("level"), "the error still says what was wrong: {e}");
     let _ = Key(vec![]);
 }
 

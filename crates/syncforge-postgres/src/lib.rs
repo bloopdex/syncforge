@@ -72,7 +72,16 @@ pub(crate) fn pg_error(e: postgres::Error, context: &str) -> Error {
             "42501" => ErrorKind::Auth,
             _ => ErrorKind::Database,
         };
-        return Error::new(kind, format!("{context}: {} (SQLSTATE {code})", db.message()));
+        let message = if kind == ErrorKind::InvalidRecord {
+            let names: Vec<&str> = [db.schema(), db.table(), db.column(), db.datatype(), db.constraint()]
+                .into_iter()
+                .flatten()
+                .collect();
+            redact_values(db.message(), &names)
+        } else {
+            db.message().to_string()
+        };
+        return Error::new(kind, format!("{context}: {message} (SQLSTATE {code})"));
     }
     // No server error: the connection failed or broke (refused, reset, closed, TLS).
     Error::new(ErrorKind::Connection, format!("{context}: {e}"))
@@ -179,6 +188,42 @@ pub(crate) fn collated(expr: &str, ty: &LogicalType) -> String {
     } else {
         expr.to_string()
     }
+}
+
+/// Data errors quote the offending value in their message (`invalid input syntax for type integer: "…"`), and errors
+/// end up in logs and dead letters. Everything from the first to the last double quote is replaced, except names of
+/// schema objects the server reported separately. Over-redacting is acceptable; a value may contain quotes itself.
+fn redact_values(message: &str, names: &[&str]) -> String {
+    let mut m = message.to_string();
+    for (i, n) in names.iter().enumerate() {
+        m = m.replace(&format!("\"{n}\""), &format!("\u{1}{i}\u{1}"));
+    }
+    if let (Some(a), Some(z)) = (m.find('"'), m.rfind('"')) {
+        m.replace_range(a..=z, "\"…\"");
+    }
+    for (i, n) in names.iter().enumerate() {
+        m = m.replace(&format!("\u{1}{i}\u{1}"), &format!("\"{n}\""));
+    }
+    m
+}
+
+#[test]
+fn data_error_values_are_redacted_but_object_names_kept() {
+    let r = |m: &str, n: &[&str]| redact_values(m, n);
+    assert_eq!(
+        r(r#"invalid input syntax for type integer: "s3cret""#, &[]),
+        r#"invalid input syntax for type integer: "…""#
+    );
+    assert_eq!(
+        r(r#"value "a"b"c" is out of range"#, &[]),
+        r#"value "…" is out of range"#
+    );
+    let m = r#"new row for relation "orders" violates check constraint "orders_total_check""#;
+    assert_eq!(r(m, &["orders", "orders_total_check"]), m);
+    assert_eq!(
+        r("value too long for type character varying(5)", &[]),
+        "value too long for type character varying(5)"
+    );
 }
 
 #[cfg(test)]
