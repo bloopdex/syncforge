@@ -427,4 +427,67 @@ fn main() {
             );
         }
     }
+    if want("partition") {
+        // Would copying one large table as concurrent key ranges help (v3 "partitioned snapshots")? Simulated with
+        // one source table per key range, all written into the same destination table by concurrent pipelines.
+        const K: u64 = 4;
+        b.pg.exec(
+            "src",
+            "CREATE TABLE part_whole AS SELECT * FROM orders; ALTER TABLE part_whole ADD PRIMARY KEY (id);",
+        );
+        for i in 0..K {
+            b.pg.exec(
+                "src",
+                &format!(
+                    "CREATE TABLE part_{i} AS SELECT * FROM orders WHERE (id - 1) * {K} / {n} = {i};
+                     ALTER TABLE part_{i} ADD PRIMARY KEY (id);"
+                ),
+            );
+        }
+        b.pg.exec("src", "VACUUM ANALYZE;");
+        b.pg.exec("dst", "CREATE TABLE part_all (LIKE orders INCLUDING ALL);");
+        for round in 0..2 {
+            b.pg.exec("dst", "TRUNCATE part_all;");
+            b.pg.exec("dst", "VACUUM ANALYZE part_all;");
+            let p = pipeline(
+                &format!("whole{round}"),
+                src.clone(),
+                dst.clone(),
+                Mode::Full,
+                1000,
+                stream("part_whole", "part_all", None),
+            );
+            let (el, st) = b.pg_run(&p);
+            report("partition_one_stream", n, el, st);
+            b.pg.exec("dst", "TRUNCATE part_all;");
+            b.pg.exec("dst", "VACUUM ANALYZE part_all;");
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for i in 0..K {
+                    let p = pipeline(
+                        &format!("rng{i}r{round}"),
+                        src.clone(),
+                        dst.clone(),
+                        Mode::Full,
+                        1000,
+                        stream(&format!("part_{i}"), "part_all", None),
+                    );
+                    let (path, log) = (b.dir.path().join(format!("rng{i}.db")), b.log.clone());
+                    sc.spawn(move || {
+                        let (mut s, mut d) = (
+                            PgSource::new(p.source.clone()),
+                            PgDestination::new(p.destination.clone()),
+                        );
+                        let mut state = SqliteState::open(&path).unwrap();
+                        let r = Engine::new(&p, &mut s, &mut d, &mut state, log)
+                            .run(RunOptions::default())
+                            .unwrap();
+                        assert!(r.error.is_none(), "{:?}", r.error);
+                    });
+                }
+            });
+            assert_eq!(b.pg.scalar_i64("dst", "SELECT count(*) FROM part_all"), n as i64);
+            report("partition_4_ranges_concurrent", n, t.elapsed(), json!({"ranges": K}));
+        }
+    }
 }
