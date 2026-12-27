@@ -14,14 +14,19 @@ The crates are not published to crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-syncforge-core = { git = "https://github.com/bloopdex/syncforge", tag = "v2.0.0" }
-syncforge-postgres = { git = "https://github.com/bloopdex/syncforge", tag = "v2.0.0" }
-syncforge-state = { git = "https://github.com/bloopdex/syncforge", tag = "v2.0.0" }
+syncforge-core = { git = "https://github.com/bloopdex/syncforge", tag = "v4.0.0" }
+syncforge-postgres = { git = "https://github.com/bloopdex/syncforge", tag = "v4.0.0" }
+syncforge-state = { git = "https://github.com/bloopdex/syncforge", tag = "v4.0.0" }
 ```
 
-**Stability.** The configuration file and the CLI are the stable public interface (see CHANGELOG). The Rust API
-follows semantic versioning per release but may change in any major version until v4.0.0, which commits to a
-stable library API. Pin a tag.
+**Stability** ([ADR-013](adr/013-stable-interfaces-in-4x.md)). From 4.0, the configuration file, the CLI, the
+management API (`/v1`) and the library modules are stable across 4.x: minor releases only add. Types that will grow
+are `#[non_exhaustive]`, so build them with their constructors (`Change::upsert`, `ReadBatch::new`,
+`StreamBinding::new`, `Endpoint::new`, `StreamConfig::new`, `PipelineConfig::new`, `CdcConfig::new`) or with
+`Default` plus field assignment (`Capabilities`, `ApplyStats`, `RunOptions`), and give `match`es on `Mode`,
+`ErrorKind`, `Health`, `OnConflict` and the like a `_` arm that refuses what it does not know.
+[`tests/external_connector.rs`](../crates/syncforge-core/tests/external_connector.rs) is a complete connector
+written against this API from outside the crate. Pin a tag.
 
 ## Embedding
 

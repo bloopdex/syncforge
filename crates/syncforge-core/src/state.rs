@@ -6,6 +6,7 @@ use crate::connector::Position;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RunStatus {
     Running,
     Succeeded,
@@ -23,6 +24,7 @@ impl RunStatus {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct RunStats {
     pub records_read: u64,
     pub upserted: u64,
@@ -49,6 +51,7 @@ impl RunStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeadLetter {
     pub run: i64,
     pub pipeline: String,

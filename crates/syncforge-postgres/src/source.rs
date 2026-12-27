@@ -273,12 +273,18 @@ impl Source for PgSource {
     fn read(&mut self, b: &StreamBinding, mode: Mode, from: &Position, limit: usize) -> Result<ReadBatch> {
         let t = self.table(b)?;
         let ncols = b.schema.columns.len();
+        if !matches!(mode, Mode::Full | Mode::Cdc | Mode::Incremental) {
+            return Err(Error::config(format!(
+                "mode {} is not supported by the postgres source",
+                mode.as_str()
+            )));
+        }
         let rows = match mode {
             Mode::Full | Mode::Cdc => {
                 let after = key_from_position(b, from.get("after"))?;
                 self.key_page("copy", b, after.as_ref(), limit, true)?
             }
-            Mode::Incremental => {
+            _ => {
                 let cur = t
                     .cursor
                     .clone()
@@ -343,7 +349,6 @@ impl Source for PgSource {
         }
         let next = match (changes.last(), mode) {
             (None, _) => from.clone(),
-            (Some(last), Mode::Full | Mode::Cdc) => Position(json!({"after": last.record.key(&b.schema).to_json()})),
             (Some(last), Mode::Incremental) => {
                 let cur = t.cursor.as_ref().unwrap();
                 let text = rows.last().unwrap()[ncols].clone();
@@ -352,16 +357,13 @@ impl Source for PgSource {
                 value_from_json(&value_to_json(&cv), &cur.ty)?;
                 Position(json!({"cursor": value_to_json(&cv), "key": last.record.key(&b.schema).to_json()}))
             }
+            (Some(last), _) => Position(json!({"after": last.record.key(&b.schema).to_json()})),
         };
         self.conn.stopped_at(match mode {
-            Mode::Full | Mode::Cdc => next.get("after").cloned().unwrap_or_default().to_string(),
             Mode::Incremental => next.to_json_string(),
+            _ => next.get("after").cloned().unwrap_or_default().to_string(),
         });
-        Ok(ReadBatch {
-            changes,
-            next,
-            exhausted,
-        })
+        Ok(ReadBatch::new(changes, next, exhausted))
     }
 
     fn cdc_start(&mut self, cdc: &CdcConfig, bindings: &[StreamBinding], restart: bool) -> Result<Position> {

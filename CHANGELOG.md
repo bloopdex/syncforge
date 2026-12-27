@@ -19,9 +19,14 @@ options, exit codes, `--json` output fields) are the public interface.
 ### Changed
 - CDC: when the change log has nothing more, the checkpoint moves to the server's flushed WAL, so the slot no
   longer retains WAL of transactions that produced no rows (writes to unpublished tables).
-- Library: `Change` is `#[non_exhaustive]`; build it with `Change::upsert`, `Change::delete` and `with_origin`.
-  `Change` gained `origin`, `Capabilities` gained `latest_wins`, `ApplyStats` and `RunStats` gained `superseded`,
-  `CdcConfig` gained `bidirectional`, `OnConflict` gained `Latest`.
+- **Library API is stable from 4.0** (ADR-013): types that will grow are `#[non_exhaustive]` and built with
+  constructors (`Change::upsert`/`delete`/`with_origin`, `ReadBatch::new`, `StreamBinding::new`, `Endpoint::new`,
+  `StreamConfig::new`, `PipelineConfig::new`, `CdcConfig::new`) or `Default` plus field assignment (`Capabilities`,
+  `ApplyStats`, `RunOptions`). Matches on `Mode`, `ErrorKind`, `Health`, `OnConflict` and similar need a `_` arm.
+  New fields: `Change.origin`, `Capabilities.latest_wins`, `ApplyStats`/`RunStats.superseded`,
+  `CdcConfig.bidirectional`; new variant `OnConflict::Latest`.
+- The configuration format stays `version: 1`: every 4.0 addition is optional and defaults to 3.x behavior, so
+  no migration is needed (ADR-013).
 
 ## [3.0.0] — 2026-12-27
 

@@ -30,6 +30,7 @@ impl Position {
 
 /// A stream as the engine and connectors see it after discovery.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct StreamBinding {
     pub index: usize,
     pub config: StreamConfig,
@@ -38,6 +39,9 @@ pub struct StreamBinding {
 }
 
 impl StreamBinding {
+    pub fn new(index: usize, config: StreamConfig, schema: Schema) -> StreamBinding {
+        StreamBinding { index, config, schema }
+    }
     /// The checkpoint scope name of this stream (unique per pipeline: destinations are unique).
     pub fn scope(&self) -> &str {
         &self.config.destination
@@ -46,6 +50,7 @@ impl StreamBinding {
 
 /// One read from a source.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ReadBatch {
     pub changes: Vec<Change>,
     /// The position after the last change of this batch. Valid to checkpoint only once every change of the batch
@@ -53,6 +58,16 @@ pub struct ReadBatch {
     pub next: Position,
     /// True when the source had nothing beyond `next` at read time.
     pub exhausted: bool,
+}
+
+impl ReadBatch {
+    pub fn new(changes: Vec<Change>, next: Position, exhausted: bool) -> ReadBatch {
+        ReadBatch {
+            changes,
+            next,
+            exhausted,
+        }
+    }
 }
 
 pub trait Source: Send {
@@ -113,6 +128,7 @@ pub trait Source: Send {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Health {
     Ok,
     /// Works, but needs attention (cost, risk, a pending action).
@@ -123,6 +139,7 @@ pub enum Health {
 
 /// One result of `syncforge doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct Finding {
     pub check: String,
     pub health: Health,
@@ -147,7 +164,8 @@ impl Finding {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// Data and checkpoint commit atomically, so a batch is applied exactly once (I2, I3).
     pub transactional: bool,
@@ -168,6 +186,7 @@ pub struct Capabilities {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct ApplyStats {
     pub upserted: u64,
     pub deleted: u64,

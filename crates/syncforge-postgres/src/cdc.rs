@@ -404,11 +404,11 @@ impl PgSource {
             last = last.max(flushed);
         }
         let out = self.fill_unchanged(bindings, out, fills)?;
-        Ok(ReadBatch {
-            changes: out,
-            next: Position(json!({ "lsn": format_lsn(last) })),
+        Ok(ReadBatch::new(
+            out,
+            Position(json!({ "lsn": format_lsn(last) })),
             exhausted,
-        })
+        ))
     }
 
     fn map_relation(

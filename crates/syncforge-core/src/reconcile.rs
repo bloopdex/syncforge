@@ -79,6 +79,7 @@ impl<'a> OrderedScan<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Diff {
     MissingInDestination,
     ExtraInDestination,
@@ -96,6 +97,7 @@ impl Diff {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct StreamReport {
     pub stream: String,
     pub source_rows: u64,

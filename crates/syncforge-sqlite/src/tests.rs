@@ -1,19 +1,12 @@
 use super::*;
-use std::time::Duration;
 use syncforge_core::config::{StreamConfig, TlsMode};
 use syncforge_core::model::{Column, Schema};
 
 fn ep(path: &std::path::Path) -> Endpoint {
-    Endpoint {
-        kind: "sqlite".into(),
-        url: None,
-        path: Some(path.to_path_buf()),
-        password: None,
-        tls: TlsMode::Disable,
-        ca_file: None,
-        connect_timeout: Duration::from_secs(1),
-        statement_timeout: Duration::from_secs(1),
-    }
+    let mut e = Endpoint::new("sqlite");
+    e.path = Some(path.to_path_buf());
+    e.tls = TlsMode::Disable;
+    e
 }
 
 fn col(name: &str, ty: LogicalType, nullable: bool) -> Column {
@@ -26,25 +19,14 @@ fn col(name: &str, ty: LogicalType, nullable: bool) -> Column {
 }
 
 fn binding(table: &str, cols: Vec<Column>) -> StreamBinding {
-    StreamBinding {
-        index: 0,
-        config: StreamConfig {
-            source: table.into(),
-            destination: table.into(),
-            key: None,
-            columns: None,
-            cursor: None,
-            lookback: None,
-            delete_missing: false,
-            soft_delete_column: None,
-            transform: Default::default(),
-            on_conflict: Default::default(),
-        },
-        schema: Schema {
+    StreamBinding::new(
+        0,
+        StreamConfig::new(table),
+        Schema {
             columns: cols,
             key: vec![0],
         },
-    }
+    )
 }
 
 fn up(vals: Vec<Value>) -> Change {

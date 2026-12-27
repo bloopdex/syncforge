@@ -23,12 +23,21 @@ use std::time::{Duration, Instant};
 pub const CDC_SCOPE: &str = "@cdc";
 
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// Forget every checkpoint of the pipeline and synchronize from the beginning.
     pub resync: bool,
 }
 
+impl RunOptions {
+    pub fn with_resync(mut self, resync: bool) -> RunOptions {
+        self.resync = resync;
+        self
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct StreamOutcome {
     pub stream: String,
     pub stats: RunStats,
@@ -37,6 +46,7 @@ pub struct StreamOutcome {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct RunReport {
     pub run: i64,
     pub pipeline: String,

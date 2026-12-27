@@ -5,9 +5,7 @@
 
 use serde_json::json;
 use std::time::{Duration, Instant};
-use syncforge_core::config::{
-    CdcConfig, Endpoint, Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy, StreamConfig, TlsMode,
-};
+use syncforge_core::config::{CdcConfig, Endpoint, Mode, OnConflict, PipelineConfig, StreamConfig, TlsMode};
 use syncforge_core::connector::{Destination, Source, StreamBinding};
 use syncforge_core::engine::{Engine, RunOptions};
 use syncforge_core::log::{Format, Level, Logger};
@@ -17,47 +15,25 @@ use syncforge_state::SqliteState;
 use syncforge_testkit::PgCluster;
 
 fn pg_ep(url: String) -> Endpoint {
-    Endpoint {
-        kind: "postgres".into(),
-        url: Some(url),
-        path: None,
-        password: None,
-        tls: TlsMode::Disable,
-        ca_file: None,
-        connect_timeout: Duration::from_secs(10),
-        statement_timeout: Duration::from_secs(3600),
-    }
+    let mut e = Endpoint::new("postgres");
+    e.url = Some(url);
+    e.tls = TlsMode::Disable;
+    e.statement_timeout = Duration::from_secs(3600);
+    e
 }
 
 fn stream(src: &str, dst: &str, cursor: Option<&str>) -> StreamConfig {
-    StreamConfig {
-        source: src.into(),
-        destination: dst.into(),
-        key: None,
-        columns: None,
-        cursor: cursor.map(String::from),
-        lookback: Some(Duration::ZERO),
-        delete_missing: false,
-        soft_delete_column: None,
-        transform: Default::default(),
-        on_conflict: Default::default(),
-    }
+    let mut s = StreamConfig::new(src);
+    s.destination = dst.into();
+    s.cursor = cursor.map(String::from);
+    s.lookback = Some(Duration::ZERO);
+    s
 }
 
 fn pipeline(name: &str, src: Endpoint, dst: Endpoint, mode: Mode, batch: usize, s: StreamConfig) -> PipelineConfig {
-    PipelineConfig {
-        name: name.into(),
-        source: src,
-        destination: dst,
-        mode,
-        batch_size: batch,
-        on_invalid: OnInvalid::Fail,
-        retry: RetryPolicy::default(),
-        cdc: None,
-        mask_key: None,
-        parallelism: 1,
-        streams: vec![s],
-    }
+    let mut p = PipelineConfig::new(name, src, dst, mode, vec![s]);
+    p.batch_size = batch;
+    p
 }
 
 struct Bench {
@@ -239,11 +215,7 @@ fn main() {
             stream("orders", "orders", None),
         );
         p.streams[0].lookback = None;
-        p.cdc = Some(CdcConfig {
-            publication: "bench_pub".into(),
-            slot: "bench_slot".into(),
-            bidirectional: false,
-        });
+        p.cdc = Some(CdcConfig::new("bench_pub", "bench_slot"));
         let (el, st) = b.pg_run(&p);
         report("cdc_snapshot", n, el, st);
         let changed = (n / 100).max(1);
@@ -278,11 +250,7 @@ fn main() {
         let mut s = PgSource::new(src.clone());
         let mut d = PgDestination::new(dst.clone());
         let schema = s.discover(&p.streams[0], Mode::Full).unwrap();
-        let bind = StreamBinding {
-            index: 0,
-            config: p.streams[0].clone(),
-            schema,
-        };
+        let bind = StreamBinding::new(0, p.streams[0].clone(), schema);
         d.prepare("full", std::slice::from_ref(&bind)).unwrap();
         let t = Instant::now();
         let mut ss = OrderedScan::new("source", &bind, 5000, None, |a, k| s.scan(&bind, a, k));
@@ -327,11 +295,7 @@ fn main() {
         );
         let mut s = PgSource::new(src.clone());
         let schema = s.discover(&p.streams[0], Mode::Full).unwrap();
-        let bind = StreamBinding {
-            index: 0,
-            config: p.streams[0].clone(),
-            schema,
-        };
+        let bind = StreamBinding::new(0, p.streams[0].clone(), schema);
         let t = Instant::now();
         let mut ss = OrderedScan::new("source", &bind, 1000, None, |a, k| s.scan(&bind, a, k));
         let mut rows = 0u64;

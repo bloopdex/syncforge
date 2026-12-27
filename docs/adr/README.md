@@ -14,6 +14,7 @@
 | [010](010-concurrent-streams-with-per-stream-locks.md) | Streams run concurrently in workers with their own sessions, each stream fenced by its own lock |
 | [011](011-bidirectional-sync-with-origins-and-commit-times.md) | Bidirectional sync: replication origins stop echoes, commit times pick the winner, deletes always win |
 | [012](012-management-api.md) | A token-guarded HTTP management API that reads everything from the state store |
+| [013](013-stable-interfaces-in-4x.md) | What 4.x keeps stable, how it grows without breaking, and why there is no config v2 |
 
 Format: context (with the alternatives considered), decision, consequences. New decisions get the next number;
 superseded ones stay and are marked.

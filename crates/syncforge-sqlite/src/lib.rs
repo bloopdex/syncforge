@@ -341,14 +341,12 @@ fn statements(t: &Table, b: &StreamBinding) -> (String, String) {
 
 impl Destination for SqliteDestination {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactional: true,
-            idempotent: true,
-            exclusive_lock: true,
-            conflict_detection: true,
-            parallel_apply: false,
-            latest_wins: false,
-        }
+        let mut c = Capabilities::default();
+        c.transactional = true;
+        c.idempotent = true;
+        c.exclusive_lock = true;
+        c.conflict_detection = true;
+        c
     }
 
     fn lock(&mut self, pipeline: &str) -> Result<()> {

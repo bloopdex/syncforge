@@ -439,6 +439,7 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
                             Health::Ok => "ok  ",
                             Health::Warn => "WARN",
                             Health::Fail => "FAIL",
+                            _ => "????",
                         };
                         s.push_str(&format!("  {mark} {}: {}\n", f.check, f.detail));
                     }
@@ -485,11 +486,7 @@ fn doctor(cfg: &Config, p: &PipelineConfig) -> Vec<Finding> {
                         schema.key_names().join(", ")
                     ),
                 ));
-                bindings.push(StreamBinding {
-                    index,
-                    config: sc.clone(),
-                    schema,
-                });
+                bindings.push(StreamBinding::new(index, sc.clone(), schema));
             }
             Err(e) => out.push(Finding::from_error(check, &e)),
         }
@@ -556,7 +553,7 @@ fn run_pipeline(cfg: &Config, p: &PipelineConfig, resync: bool, log: &Logger) ->
     let workers = || Ok((make_source(&p.source)?, make_destination(&p.destination)?));
     Engine::new(p, source.as_mut(), destination.as_mut(), &mut state, log.clone())
         .with_workers(&workers)
-        .run(RunOptions { resync })
+        .run(RunOptions::default().with_resync(resync))
 }
 
 fn human_report(r: &RunReport) -> String {
@@ -623,11 +620,7 @@ fn reconcile(
         let schema = retry(&p.retry, &log, "discover", &mut retries, |_| {
             source.discover(sc, p.mode)
         })?;
-        bindings.push(StreamBinding {
-            index,
-            config: sc.clone(),
-            schema,
-        });
+        bindings.push(StreamBinding::new(index, sc.clone(), schema));
     }
     if bindings.is_empty() {
         return Err(Error::config(format!(

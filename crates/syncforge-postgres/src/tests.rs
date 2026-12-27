@@ -8,40 +8,20 @@ use syncforge_core::model::{Key, Op};
 use syncforge_testkit::PgCluster;
 
 fn ep(pg: &PgCluster, db: &str) -> Endpoint {
-    Endpoint {
-        kind: "postgres".into(),
-        url: Some(pg.url(db)),
-        path: None,
-        password: None,
-        tls: TlsMode::Disable,
-        ca_file: None,
-        connect_timeout: Duration::from_secs(10),
-        statement_timeout: Duration::from_secs(60),
-    }
+    let mut e = Endpoint::new("postgres");
+    e.url = Some(pg.url(db));
+    e.tls = TlsMode::Disable;
+    e.statement_timeout = Duration::from_secs(60);
+    e
 }
 
 fn stream(src: &str) -> StreamConfig {
-    StreamConfig {
-        source: src.into(),
-        destination: src.into(),
-        key: None,
-        columns: None,
-        cursor: None,
-        lookback: None,
-        delete_missing: false,
-        soft_delete_column: None,
-        transform: Default::default(),
-        on_conflict: Default::default(),
-    }
+    StreamConfig::new(src)
 }
 
 fn bind(s: &mut PgSource, sc: StreamConfig, mode: Mode) -> StreamBinding {
     let schema = s.discover(&sc, mode).unwrap();
-    StreamBinding {
-        index: 0,
-        config: sc,
-        schema,
-    }
+    StreamBinding::new(0, sc, schema)
 }
 
 const TYPES: &str = "CREATE TABLE public.items (
@@ -288,19 +268,15 @@ fn unreachable_server_is_a_transient_connection_error() {
 }
 
 fn ep_unreachable() -> Endpoint {
-    Endpoint {
-        kind: "postgres".into(),
-        url: Some(format!(
-            "postgres://postgres@127.0.0.1:{}/x",
-            syncforge_testkit::free_port()
-        )),
-        path: None,
-        password: None,
-        tls: TlsMode::Disable,
-        ca_file: None,
-        connect_timeout: Duration::from_secs(2),
-        statement_timeout: Duration::from_secs(5),
-    }
+    let mut e = Endpoint::new("postgres");
+    e.url = Some(format!(
+        "postgres://postgres@127.0.0.1:{}/x",
+        syncforge_testkit::free_port()
+    ));
+    e.tls = TlsMode::Disable;
+    e.connect_timeout = Duration::from_secs(2);
+    e.statement_timeout = Duration::from_secs(5);
+    e
 }
 
 /// Enum and fixed-width `char` keys are text in the canonical model; they must page and reconcile like text.
@@ -457,11 +433,7 @@ fn destination_columns_that_would_alter_values_are_refused() {
 }
 
 fn cdc_cfg() -> syncforge_core::config::CdcConfig {
-    syncforge_core::config::CdcConfig {
-        publication: "pub".into(),
-        slot: "sf_test".into(),
-        bidirectional: false,
-    }
+    syncforge_core::config::CdcConfig::new("pub", "sf_test")
 }
 
 fn cdc_bindings(src: &mut PgSource, tables: &[&str]) -> Vec<StreamBinding> {
@@ -470,11 +442,8 @@ fn cdc_bindings(src: &mut PgSource, tables: &[&str]) -> Vec<StreamBinding> {
         .enumerate()
         .map(|(index, t)| {
             let sc = stream(t);
-            StreamBinding {
-                index,
-                schema: src.discover(&sc, Mode::Cdc).unwrap(),
-                config: sc,
-            }
+            let schema = src.discover(&sc, Mode::Cdc).unwrap();
+            StreamBinding::new(index, sc, schema)
         })
         .collect()
 }

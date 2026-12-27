@@ -166,6 +166,7 @@ pub struct Config {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Mode {
     Full,
     Incremental,
@@ -184,6 +185,7 @@ impl Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OnInvalid {
     /// Stop the stream at the first invalid record (default: nothing is skipped without an operator decision).
     Fail,
@@ -193,6 +195,7 @@ pub enum OnInvalid {
 
 /// What a stream does when the destination row changed since SyncForge last wrote it (ADR-009).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OnConflict {
     /// The destination is a replica: write the change (no detection, no bookkeeping).
     #[default]
@@ -213,6 +216,7 @@ pub enum TlsMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Endpoint {
     pub kind: String,
     pub url: Option<String>,
@@ -225,6 +229,20 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// An endpoint of `kind` with the configuration file's defaults; set `url` or `path` and the rest as needed.
+    pub fn new(kind: impl Into<String>) -> Endpoint {
+        Endpoint {
+            kind: kind.into(),
+            url: None,
+            path: None,
+            password: None,
+            tls: TlsMode::VerifyFull,
+            ca_file: None,
+            connect_timeout: Duration::from_secs(10),
+            statement_timeout: Duration::from_secs(300),
+        }
+    }
+
     /// Log-safe description (the URL never carries a password: validation refuses one).
     pub fn describe(&self) -> String {
         match (&self.url, &self.path) {
@@ -236,6 +254,7 @@ impl Endpoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RetryPolicy {
     pub max_attempts: u32,
     pub initial_backoff: Duration,
@@ -253,6 +272,7 @@ impl Default for RetryPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct StreamConfig {
     /// Source object, e.g. `public.orders` or `orders`.
     pub source: String,
@@ -274,6 +294,7 @@ pub struct StreamConfig {
 
 /// Applied in this order to each source row: filter, mask, rename. Every name is a source column name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TransformConfig {
     /// Rows must pass every condition; an upserted row that does not is deleted from the destination.
     pub filter: Vec<Condition>,
@@ -300,6 +321,7 @@ pub struct Condition {
 
 /// Compares the value's text form (`NULL` matches only `IsNull(true)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Test {
     In(Vec<String>),
     NotIn(Vec<String>),
@@ -307,6 +329,7 @@ pub enum Test {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mask {
     /// Keyed BLAKE3 of the value (64 hex characters): equal values stay equal, the value is not recoverable
     /// without the key. `NULL` stays `NULL`.
@@ -316,6 +339,7 @@ pub enum Mask {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct PipelineConfig {
     pub name: String,
     pub source: Endpoint,
@@ -334,6 +358,7 @@ pub struct PipelineConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CdcConfig {
     /// A publication the user created on the source, covering every stream's table.
     pub publication: String,
@@ -342,6 +367,61 @@ pub struct CdcConfig {
     /// One of two pipelines that write each other's database (ADR-011): the change log leaves out changes the
     /// other direction applied, and every stream resolves conflicts with `on_conflict: latest`.
     pub bidirectional: bool,
+}
+
+impl StreamConfig {
+    /// A stream of `source` into the object of the same name, with the configuration file's defaults.
+    pub fn new(source: impl Into<String>) -> StreamConfig {
+        let source = source.into();
+        StreamConfig {
+            destination: source.clone(),
+            source,
+            key: None,
+            columns: None,
+            cursor: None,
+            lookback: None,
+            delete_missing: false,
+            soft_delete_column: None,
+            transform: TransformConfig::default(),
+            on_conflict: OnConflict::default(),
+        }
+    }
+}
+
+impl PipelineConfig {
+    /// A pipeline with the configuration file's defaults (batch size 1000, parallelism 1, default retries).
+    /// Library users get the same validation by building the file text and calling `config::parse`.
+    pub fn new(
+        name: impl Into<String>,
+        source: Endpoint,
+        destination: Endpoint,
+        mode: Mode,
+        streams: Vec<StreamConfig>,
+    ) -> PipelineConfig {
+        PipelineConfig {
+            name: name.into(),
+            source,
+            destination,
+            mode,
+            batch_size: 1000,
+            parallelism: 1,
+            on_invalid: OnInvalid::Fail,
+            retry: RetryPolicy::default(),
+            cdc: None,
+            mask_key: None,
+            streams,
+        }
+    }
+}
+
+impl CdcConfig {
+    pub fn new(publication: impl Into<String>, slot: impl Into<String>) -> CdcConfig {
+        CdcConfig {
+            publication: publication.into(),
+            slot: slot.into(),
+            bidirectional: false,
+        }
+    }
 }
 
 /// A lowercase SQL name, usable unquoted in pgoutput's option list.

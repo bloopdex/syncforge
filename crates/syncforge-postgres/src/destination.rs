@@ -418,14 +418,14 @@ fn resolve_latest(
 
 impl Destination for PgDestination {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactional: true,
-            idempotent: true,
-            exclusive_lock: true,
-            conflict_detection: true,
-            parallel_apply: true,
-            latest_wins: true,
-        }
+        let mut c = Capabilities::default();
+        c.transactional = true;
+        c.idempotent = true;
+        c.exclusive_lock = true;
+        c.conflict_detection = true;
+        c.parallel_apply = true;
+        c.latest_wins = true;
+        c
     }
 
     fn lock(&mut self, pipeline: &str) -> Result<()> {
