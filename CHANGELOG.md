@@ -9,14 +9,21 @@ options, exit codes, `--json` output fields) are the public interface.
 ### Added
 - `parallelism: N` (pipeline, default 1): `full` and `incremental` streams are synchronized concurrently by up to N
   workers, each with its own source and destination connections, for PostgreSQL destinations. Every stream is also
-  fenced by its own lock, so a second runner can never write a stream a worker is writing (ADR-010). Measured
+  fenced by its own lock, so a second runner can never write a stream a worker is writing (ADR-010; see "Upgrading from 2.x"). Measured
   about 4× faster for four tables with `parallelism: 4` (docs/benchmarks.md).
 - `syncforge-bench headroom` and `partition`, and an on-demand `bench` workflow (hosted Linux and Windows runners).
 
 ### Changed
 - Connector contract: `Capabilities` gained `parallel_apply`; destinations with it are also locked per stream
-  (`lock("<pipeline>:<stream scope>")`). `StateStore` requires `Send`. Library: `Engine::with_workers`.
-- PostgreSQL: every run also takes one advisory lock per stream.
+  (`lock("<pipeline>:<stream scope>")`, released with the new `unlock`, default no-op). `StateStore` requires `Send`.
+  Library: `Engine::with_workers`.
+- PostgreSQL: every run also takes one advisory lock per stream, held while the stream runs, and refuses two
+  streams that resolve to the same destination table (`orders` and `public.orders`).
+
+### Upgrading from 2.x
+- Do not run a 2.x and a 3.x runner on the same pipeline: 2.x takes no stream locks, so only the pipeline lock
+  separates them. Upgrade every host that runs the pipeline.
+- No configuration or state changes are needed; `parallelism` defaults to 1.
 
 ## [2.0.0] — 2026-12-27
 

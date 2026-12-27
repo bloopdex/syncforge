@@ -1291,4 +1291,13 @@ fn parallel_streams_converge_and_are_fenced_per_stream() {
         "{}",
         stderr(&o)
     );
+
+    // Two streams that name the same destination table differently are refused before anything is written.
+    let c = env.config(&full(2).replace(
+        streams,
+        "      - { source: public.orders, destination: orders }\n      - { source: public.orders2, destination: public.orders }\n",
+    ));
+    let o = syncforge(&c, &["run"], None);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("both write destination table"), "{}", stderr(&o));
 }

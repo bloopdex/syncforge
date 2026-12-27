@@ -69,7 +69,9 @@ The essentials:
   `conflict_detection`, `parallel_apply`. For conflict detection, call `syncforge_core::conflict::check` inside
   the batch transaction, with the current row read under lock (ADR-009). With `parallel_apply`, several sessions
   of one run apply different streams at once, and `lock` is also called with `"<pipeline>:<stream scope>"` names:
-  each such lock must exclude other sessions like the pipeline lock (ADR-010).
+  each such lock must exclude other sessions like the pipeline lock, be released by `unlock`, and be re-taken
+  with every other held lock after a reconnect (ADR-010). The contract suite checks exclusion, not the re-take
+  (it cannot drop a connection generically): test that in the connector's own suite.
 
 **Source**
 - `discover` resolves a stream's columns, types and key, and refuses what it cannot read faithfully. `read`

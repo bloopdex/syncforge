@@ -34,9 +34,14 @@ behind a mutex. The report lists streams in configuration order.
 **Fencing.** A worker's session cannot hold the pipeline lock (the main session has it), and the main session is
 idle while workers run, so it would not notice if it lost the lock. Therefore every stream also has its own lock,
 `"<pipeline>:<stream scope>"` (PostgreSQL: `pg_try_advisory_lock(1600082758, hashtext(…))`), taken by the session
-that writes it and re-taken on every reconnect (as I7). Sequential runs take the stream locks too. So even if a
-second runner gets the pipeline lock while this run's workers are still writing, it is refused on each stream a
-worker holds.
+that writes it before anything else touches the stream (including `--resync` clearing), re-taken on every
+reconnect (as I7), and released when the stream is done. Sequential runs take the stream locks too, and a CDC run
+takes all of them for its whole duration. So even if a second runner gets the pipeline lock while this run's
+workers are still writing, it is refused on each stream a worker holds. When the workers are done, the main
+session confirms it still holds the pipeline lock, and the run fails if it does not.
+
+Two streams whose destinations name the same table differently (`orders`, `public.orders`) are refused at
+`prepare`: they would otherwise be written concurrently.
 
 Only destinations that declare `Capabilities::parallel_apply` take stream locks and accept `parallelism` above 1.
 PostgreSQL does. SQLite does not: it has one writer per file, so it would gain nothing. A pipeline that asks for
@@ -46,10 +51,14 @@ ordered change log is applied in commit order (ADR-008).
 ## Consequences
 
 - Throughput for multi-table pipelines measured 4× locally with `parallelism: 4` (benchmarks).
-- One more advisory lock per stream per run, held for the session.
-- A worker that cannot start (connection refused) stops the others from taking new streams. Streams already
-  running finish, and the run fails with that error.
+- One more advisory lock per stream, held only while the stream runs (a session holds at most two).
+- A worker that cannot start (connection refused, too many connections) drops out and the other workers take
+  its streams; the run fails only if some stream was never started, and those are reported as "not started". A
+  worker that panics stops the others from taking new streams; the run fails and is still recorded.
 - A single large table is still copied by one worker. Partitioned copy was measured afterwards (benchmarks,
   "Partitioned copy of one table"): about 2× on Linux in most rounds, inconsistent on Windows. It is not built,
   because it needs bounded source reads and per-range checkpoints.
-- Connections per run: 2 × N (source and destination), plus the main pair.
+- Connections per run: up to 3 × N (source, destination, and the destination's scan session for `delete_missing`),
+  plus the main sessions.
+- Runners of 2.x take no stream locks. Do not let a 2.x and a 3.x runner share a pipeline: only the pipeline lock
+  separates them, and the main session of a parallel 3.x run is idle while its workers write.

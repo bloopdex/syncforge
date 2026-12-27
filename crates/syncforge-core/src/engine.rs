@@ -15,7 +15,7 @@ use crate::{Error, ErrorKind, Result, failpoint};
 use serde_json::json;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,8 @@ pub fn retry<T>(
     }
 }
 
-/// A mutex guard that survives poisoning: a worker that panicked has already failed its run.
+/// A mutex guard that survives poisoning: a worker panic is caught and fails the run, and each guarded call is
+/// a single state-store write, so the data behind a poisoned lock is still consistent.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -311,7 +312,9 @@ impl Engine<'_> {
 
     /// Up to `parallelism` workers take streams in configuration order, each with its own source and destination
     /// sessions; the run's state store is shared. A stream's batches stay in order within its worker, so every
-    /// per-stream guarantee holds unchanged. A worker that cannot start stops the others from taking new streams.
+    /// per-stream guarantee holds unchanged. A worker that cannot start drops out and the others take its streams;
+    /// a worker that panics stops the others from taking new ones. Streams nobody took are reported as not started,
+    /// and only then does the start failure fail the run.
     fn run_parallel(
         &mut self,
         run: i64,
@@ -326,6 +329,7 @@ impl Engine<'_> {
             .ok_or_else(|| Error::config("parallelism above 1 needs a connector factory (Engine::with_workers)"))?;
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
+        let extra_retries = AtomicU64::new(retries);
         let done = Mutex::new(Vec::new());
         let failure = Mutex::new(None::<Error>);
         let state = Mutex::new(&mut *self.state);
@@ -333,57 +337,90 @@ impl Engine<'_> {
         std::thread::scope(|sc| {
             for w in 0..p.parallelism.min(bindings.len()) {
                 let (log, out) = (log.with("worker", w as u64), Arc::clone(&out));
-                let (state, next, stop, done, failure) = (&state, &next, &stop, &done, &failure);
+                let (state, next, stop, done, failure, extra_retries) =
+                    (&state, &next, &stop, &done, &failure, &extra_retries);
+                let fail = move |e: Error| {
+                    lock(failure).get_or_insert(e);
+                };
                 sc.spawn(move || {
-                    let setup = factory().and_then(|(src, mut dst)| {
+                    let body = std::panic::AssertUnwindSafe(|| {
                         let mut r = 0;
-                        retry(&p.retry, &log, "prepare", &mut r, |_| {
-                            dst.prepare(&p.name, &out.bindings)
-                        })?;
-                        Ok((src, dst))
-                    });
-                    let (mut src, mut dst) = match setup {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            stop.store(true, AtomicOrdering::SeqCst);
-                            lock(failure).get_or_insert(e.context(format!("worker {w}")));
-                            return;
+                        let setup = factory().and_then(|(src, mut dst)| {
+                            retry(&p.retry, &log, "prepare", &mut r, |_| {
+                                dst.prepare(&p.name, &out.bindings)
+                            })?;
+                            Ok((src, dst))
+                        });
+                        extra_retries.fetch_add(r, AtomicOrdering::SeqCst);
+                        let (mut src, mut dst) = match setup {
+                            Ok(pair) => pair,
+                            Err(e) => return fail(e.context(format!("worker {w}"))),
+                        };
+                        let mut shared = SharedState(state);
+                        let mut worker = Engine {
+                            pipeline: p,
+                            source: &mut *src,
+                            destination: &mut *dst,
+                            state: &mut shared,
+                            log: log.clone(),
+                            out: Arc::clone(&out),
+                            workers: None,
+                        };
+                        while !stop.load(AtomicOrdering::SeqCst) {
+                            let i = next.fetch_add(1, AtomicOrdering::SeqCst);
+                            let Some(b) = bindings.get(i) else { break };
+                            let o = worker.stream_job(run, b, opts, 0, true);
+                            lock(done).push((i, o));
                         }
-                    };
-                    let mut shared = SharedState(state);
-                    let mut worker = Engine {
-                        pipeline: p,
-                        source: &mut *src,
-                        destination: &mut *dst,
-                        state: &mut shared,
-                        log,
-                        out,
-                        workers: None,
-                    };
-                    while !stop.load(AtomicOrdering::SeqCst) {
-                        let i = next.fetch_add(1, AtomicOrdering::SeqCst);
-                        let Some(b) = bindings.get(i) else { break };
-                        let o = worker.stream_job(run, b, opts, 0, true);
-                        lock(done).push((i, o));
+                    });
+                    if let Err(panic) = std::panic::catch_unwind(body) {
+                        stop.store(true, AtomicOrdering::SeqCst);
+                        let what = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        fail(Error::internal(format!("worker {w} panicked: {what}")));
                     }
                 });
             }
         });
-        let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
-        done.sort_by_key(|(i, _)| *i);
-        let first = outcomes.len();
-        outcomes.extend(done.into_iter().map(|(_, o)| o));
-        if let Some(o) = outcomes.get_mut(first) {
-            o.stats.retries += retries;
+        let mut finished: Vec<Option<StreamOutcome>> = (0..bindings.len()).map(|_| None).collect();
+        for (i, o) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            finished[i] = Some(o);
         }
-        match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(e) => Err(e),
+        let failure = failure.into_inner().unwrap_or_else(|e| e.into_inner());
+        let not_started = finished.iter().any(Option::is_none);
+        let first = outcomes.len();
+        for (b, o) in bindings.iter().zip(finished) {
+            outcomes.push(o.unwrap_or_else(|| StreamOutcome {
+                stream: b.scope().to_string(),
+                stats: RunStats::default(),
+                error: Some("not started: a worker could not start".into()),
+            }));
+        }
+        outcomes[first].stats.retries += extra_retries.into_inner();
+        // The main session was idle while the workers ran: confirm it still holds the pipeline lock (a lost session
+        // re-takes it on reconnect, or the run fails if another runner has it).
+        let mut r = 0;
+        retry(&p.retry, &self.log, "lock", &mut r, |_| self.destination.lock(&p.name))?;
+        outcomes[first].stats.retries += r;
+        match failure {
+            Some(e) if not_started => Err(e),
+            Some(e) => {
+                self.log.warn(
+                    "a worker could not start; the other workers synchronized every stream",
+                    &[("error", e.to_string().into())],
+                );
+                Ok(())
+            }
             None => Ok(()),
         }
     }
 
     /// One stream: (for a worker, whose source has not seen it yet) discovery, the stream lock where the
-    /// destination has them, the schema-change check, the sync, then the column record.
+    /// destination has them, the schema-change check, the sync, then the column record. The stream lock is
+    /// released when the stream is done, so a run never holds more than one per session.
     fn stream_job(
         &mut self,
         run: i64,
@@ -398,6 +435,7 @@ impl Engine<'_> {
             retries,
             ..Default::default()
         };
+        let mut locked = None;
         let res = (|| -> Result<()> {
             if rediscover {
                 let schema = retry(&p.retry, &log, "discover", &mut stats.retries, |_| {
@@ -412,16 +450,17 @@ impl Engine<'_> {
                     .with_hint("run again"));
                 }
             }
-            if self.destination.capabilities().parallel_apply {
-                let name = format!("{}:{}", p.name, b.scope());
-                retry(&p.retry, &log, "lock", &mut stats.retries, |_| {
-                    self.destination.lock(&name)
-                })?;
-            }
+            locked = self.stream_lock(b, &log, &mut stats.retries)?;
             let columns = self.check_columns(b, opts, &log)?;
             self.sync_stream(run, b, opts, &log, &mut stats)?;
             self.save_columns(b, columns)
         })();
+        if let Some(name) = locked
+            && let Err(e) = self.destination.unlock(&name)
+        {
+            // Not fatal: the lock ends with the session at the latest.
+            log.warn("could not release the stream lock", &[("error", e.to_string().into())]);
+        }
         if let Err(e) = &res {
             log.error(
                 "stream failed",
@@ -442,6 +481,17 @@ impl Engine<'_> {
             stats,
             error: res.err().map(|e| e.to_string()),
         }
+    }
+
+    /// Takes the stream's own lock (ADR-010) where the destination has stream locks; returns its name.
+    fn stream_lock(&mut self, b: &StreamBinding, log: &Logger, retries: &mut u64) -> Result<Option<String>> {
+        if !self.destination.capabilities().parallel_apply {
+            return Ok(None);
+        }
+        let p = self.pipeline;
+        let name = format!("{}:{}", p.name, b.scope());
+        retry(&p.retry, log, "lock", retries, |_| self.destination.lock(&name))?;
+        Ok(Some(name))
     }
 
     /// Schema changes: incremental and cdc modes only copy rows that change, so a column that is new (or changed
@@ -606,6 +656,10 @@ impl Engine<'_> {
             .cdc
             .as_ref()
             .ok_or_else(|| Error::internal("mode cdc without a cdc block"))?;
+        // Every stream is written by this one session: hold all their locks (ADR-010) before clearing or copying.
+        for b in bindings {
+            self.stream_lock(b, log, &mut stats.retries)?;
+        }
         let mut columns = Vec::new();
         for b in bindings {
             columns.push(self.check_columns(b, opts, log)?);
@@ -1139,6 +1193,9 @@ mod tests {
     struct TextOrderedDst {
         rows: BTreeMap<i64, Record>,
         checkpoint: Option<Position>,
+        /// Declares `parallel_apply` and records lock calls ("+name" / "-name").
+        parallel: Option<Arc<Mutex<Vec<String>>>>,
+        panic_in_prepare: bool,
     }
 
     impl Destination for TextOrderedDst {
@@ -1148,13 +1205,23 @@ mod tests {
                 idempotent: true,
                 exclusive_lock: true,
                 conflict_detection: false,
-                parallel_apply: false,
+                parallel_apply: self.parallel.is_some(),
             }
         }
-        fn lock(&mut self, _: &str) -> Result<()> {
+        fn lock(&mut self, name: &str) -> Result<()> {
+            if let Some(calls) = &self.parallel {
+                calls.lock().unwrap().push(format!("+{name}"));
+            }
+            Ok(())
+        }
+        fn unlock(&mut self, name: &str) -> Result<()> {
+            if let Some(calls) = &self.parallel {
+                calls.lock().unwrap().push(format!("-{name}"));
+            }
             Ok(())
         }
         fn prepare(&mut self, _: &str, _: &[StreamBinding]) -> Result<()> {
+            assert!(!self.panic_in_prepare, "injected panic");
             Ok(())
         }
         fn read_checkpoint(&mut self, _: &str, _: &str) -> Result<Option<Position>> {
@@ -1224,5 +1291,127 @@ pipelines:
         let err = report.streams[0].error.clone().unwrap_or_default();
         assert!(err.contains("out of canonical order"), "{err}");
         assert_eq!(dst.rows.keys().copied().collect::<Vec<_>>(), ids, "no row was deleted");
+    }
+
+    fn parallel_cfg() -> crate::config::Config {
+        crate::config::parse(
+            "version: 1
+pipelines:
+  - name: p
+    source: { kind: postgres, url: \"postgres://u@h/db\", tls: disable }
+    destination: { kind: sqlite, path: d.db }
+    mode: full
+    batch_size: 5
+    parallelism: 2
+    retry: { max_attempts: 1 }
+    streams:
+      - { source: t1 }
+      - { source: t2 }
+      - { source: t3 }
+",
+            std::path::Path::new("t.yaml"),
+            std::path::Path::new("."),
+        )
+        .unwrap()
+    }
+
+    /// Runs the parallel pipeline; worker `n` (in factory-call order) is made by `worker(n, calls)`.
+    fn run_parallel_with(
+        worker: impl Fn(usize, Arc<Mutex<Vec<String>>>) -> Result<TextOrderedDst> + Sync,
+    ) -> (RunReport, MemoryState, Vec<String>) {
+        let cfg = parallel_cfg();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let made = AtomicUsize::new(0);
+        let factory = || -> Result<(Box<dyn Source>, Box<dyn Destination>)> {
+            let d = worker(made.fetch_add(1, AtomicOrdering::SeqCst), Arc::clone(&calls))?;
+            Ok((Box::new(Src((1..=12).collect())), Box::new(d)))
+        };
+        let mut src = Src((1..=12).collect());
+        let mut dst = TextOrderedDst {
+            parallel: Some(Arc::clone(&calls)),
+            ..Default::default()
+        };
+        let mut state = MemoryState::default();
+        let report = Engine::new(
+            &cfg.pipelines[0],
+            &mut src,
+            &mut dst,
+            &mut state,
+            Logger::new(Format::Text, Level::Error),
+        )
+        .with_workers(&factory)
+        .run(RunOptions::default())
+        .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (report, state, calls)
+    }
+
+    fn ok_worker(_: usize, calls: Arc<Mutex<Vec<String>>>) -> Result<TextOrderedDst> {
+        Ok(TextOrderedDst {
+            parallel: Some(calls),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn parallel_streams_are_locked_released_and_reported_in_order() {
+        let (r, _, calls) = run_parallel_with(ok_worker);
+        assert_eq!(r.status, RunStatus::Succeeded, "{:?}", r.error);
+        let names: Vec<_> = r.streams.iter().map(|s| s.stream.as_str()).collect();
+        assert_eq!(names, ["t1", "t2", "t3"]);
+        assert_eq!(r.stats.records_read, 36);
+        for t in ["t1", "t2", "t3"] {
+            assert!(
+                calls.contains(&format!("+p:{t}")) && calls.contains(&format!("-p:{t}")),
+                "{calls:?}"
+            );
+        }
+        assert_eq!(
+            calls.iter().filter(|c| *c == "+p").count(),
+            2,
+            "pipeline lock taken, then re-checked"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_cannot_start_fails_the_run_only_if_streams_were_left() {
+        let (r, state, _) = run_parallel_with(|_, _| Err(Error::new(ErrorKind::Connection, "refused")));
+        assert_eq!(r.status, RunStatus::Failed);
+        assert!(r.error.as_deref().unwrap_or("").contains("refused"), "{:?}", r.error);
+        assert_eq!(r.streams.len(), 3, "every stream is reported");
+        assert!(
+            r.streams
+                .iter()
+                .all(|s| s.error.as_deref() == Some("not started: a worker could not start"))
+        );
+        assert_eq!(state.runs.len(), 1, "the run is recorded");
+
+        let (r, _, _) = run_parallel_with(|n, calls| {
+            if n == 0 {
+                Err(Error::new(ErrorKind::Connection, "refused"))
+            } else {
+                ok_worker(n, calls)
+            }
+        });
+        assert_eq!(
+            r.status,
+            RunStatus::Succeeded,
+            "the other worker synchronized everything: {:?}",
+            r.error
+        );
+        assert!(r.streams.iter().all(|s| s.error.is_none()));
+    }
+
+    #[test]
+    fn a_panicking_worker_fails_the_run_and_it_is_still_recorded() {
+        let (r, state, _) = run_parallel_with(|n, calls| {
+            let mut d = ok_worker(n, calls)?;
+            d.panic_in_prepare = true;
+            Ok(d)
+        });
+        assert_eq!(r.status, RunStatus::Failed);
+        assert!(r.error.as_deref().unwrap_or("").contains("panicked"), "{:?}", r.error);
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.runs[0].1, RunStatus::Failed);
     }
 }

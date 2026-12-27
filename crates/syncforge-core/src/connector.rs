@@ -173,9 +173,16 @@ pub struct ApplyStats {
 pub trait Destination: Send {
     fn capabilities(&self) -> Capabilities;
 
-    /// Takes the pipeline's run lock (held until the destination is dropped). Fails with `ErrorKind::Locked` when
-    /// another runner holds it.
-    fn lock(&mut self, pipeline: &str) -> Result<()>;
+    /// Takes a run lock: the pipeline's (`name` is the pipeline name) or, with `parallel_apply`, a stream's
+    /// (`"<pipeline>:<stream scope>"`). Each lock is held until released or the destination is dropped, and must
+    /// still be held (or be re-taken) after any reconnect before anything is written. Fails with
+    /// `ErrorKind::Locked` when another runner holds it.
+    fn lock(&mut self, name: &str) -> Result<()>;
+
+    /// Releases a lock taken with `lock` (a stream lock once its stream is done). Default: no-op.
+    fn unlock(&mut self, _name: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Checks every destination object against its stream schema (exists, has the columns, key is unique) and
     /// installs SyncForge's bookkeeping (the checkpoint table). Never creates or alters user tables.

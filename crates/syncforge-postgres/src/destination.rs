@@ -319,6 +319,31 @@ impl Destination for PgDestination {
         Ok(())
     }
 
+    fn unlock(&mut self, name: &str) -> Result<()> {
+        self.locked.retain(|l| l != name);
+        // A lost connection has released it already; the next connection does not re-take it.
+        if self.client.as_ref().is_none_or(|c| c.is_closed()) {
+            return Ok(());
+        }
+        self.with_client(|c, ctx| {
+            c.execute(
+                "SELECT pg_advisory_unlock(    fn lock(&mut self, pipeline: &str) -> Result<()> {
+        let ctx = self.ctx();
+        let c = self.client()?;
+        try_lock(c, pipeline, &ctx)?;
+        if !self.locked.iter().any(|l| l == pipeline) {
+            self.locked.push(pipeline.to_string());
+        }
+        Ok(())
+    }
+, hashtext())",
+                &[&LOCK_CLASS, &name],
+            )
+            .map(drop)
+            .map_err(|e| pg_error(e, ctx))
+        })
+    }
+
     fn prepare(&mut self, _pipeline: &str, bindings: &[StreamBinding]) -> Result<()> {
         // CREATE … IF NOT EXISTS still demands CREATE privilege, so a pre-created table must not be "created" again.
         self.with_client(|c, ctx| {
@@ -340,8 +365,15 @@ impl Destination for PgDestination {
                 }
             })
         })?;
+        let mut seen = std::collections::HashMap::new();
         for b in bindings {
             let info = self.with_client(|c, ctx| catalog::describe(c, &b.config.destination, ctx))?;
+            if let Some(other) = seen.insert(info.qualified.clone(), b.config.destination.clone()) {
+                return Err(Error::config(format!(
+                    "streams {other} and {} both write destination table {}",
+                    b.config.destination, info.qualified
+                )));
+            }
             let at = format!("destination table {}", info.qualified);
             let mut types = Vec::new();
             let mut json_native = Vec::new();

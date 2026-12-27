@@ -34,7 +34,7 @@ Complete, validated examples are in [`examples/`](../examples).
 | `cdc.publication` | cdc only | — | A publication on the source that includes every stream's table (see [connectors](connectors.md#change-data-capture-mode-cdc)) |
 | `cdc.slot` | no | `syncforge_<name>` | The replication slot SyncForge creates and owns. Lowercase letters, digits, `_`; one per pipeline |
 | `batch_size` | no | `1000` | Rows per batch (1–100000). Each batch is one destination transaction |
-| `parallelism` | no | `1` | Streams synchronized at once (1–64), each by a worker with its own source and destination connections ([ADR-010](adr/010-concurrent-streams-with-per-stream-locks.md)). `full` and `incremental` only, PostgreSQL destinations only; each stream still runs its batches in order. Uses up to 2 × N extra connections |
+| `parallelism` | no | `1` | Streams synchronized at once (1–64), each by a worker with its own source and destination connections ([ADR-010](adr/010-concurrent-streams-with-per-stream-locks.md)). `full` and `incremental` only, PostgreSQL destinations only; each stream still runs its batches in order. Uses up to 3 × N extra connections |
 | `on_invalid` | no | `fail` | `fail`: stop the stream at the first record the destination rejects. `dead_letter`: record its key and reason, skip it, continue |
 | `retry.max_attempts` | no | `5` | Attempts per operation for transient errors (1–100) |
 | `retry.initial_backoff_ms` | no | `200` | First backoff; doubles per attempt, with jitter |
