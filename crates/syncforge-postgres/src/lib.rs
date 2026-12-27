@@ -174,7 +174,8 @@ pub(crate) fn orderable_key(ty: &LogicalType) -> bool {
 
 pub(crate) fn collated(expr: &str, ty: &LogicalType) -> String {
     if *ty == LogicalType::Text {
-        format!("{expr} COLLATE \"C\"")
+        // The cast lets enum keys (text in the canonical model, but not collatable) order the same way.
+        format!("({expr})::text COLLATE \"C\"")
     } else {
         expr.to_string()
     }

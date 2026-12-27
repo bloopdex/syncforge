@@ -273,3 +273,57 @@ fn ep_unreachable() -> Endpoint {
         statement_timeout: Duration::from_secs(5),
     }
 }
+
+/// Enum and fixed-width `char` keys are text in the canonical model; they must page and reconcile like text.
+#[test]
+fn enum_and_char_keys_page_and_scan() {
+    let Some(pg) = PgCluster::start() else { return };
+    pg.create_database("src");
+    pg.create_database("dst");
+    let ddl = "CREATE TYPE mood AS ENUM ('sad', 'ok', 'Happy');
+        CREATE TABLE public.moods (m mood PRIMARY KEY, c char(3) NOT NULL UNIQUE, n int);";
+    pg.exec("src", ddl);
+    pg.exec("dst", ddl);
+    pg.exec(
+        "src",
+        "INSERT INTO moods VALUES ('sad', 'b', 1), ('ok', 'a ', 2), ('Happy', 'C', 3);",
+    );
+    for key in [None, Some(vec!["c".to_string()])] {
+        pg.exec("dst", "TRUNCATE moods");
+        let mut src = PgSource::new(ep(&pg, "src"));
+        let mut sc = stream("public.moods");
+        sc.key = key.clone();
+        let b = bind(&mut src, sc, Mode::Full);
+        let mut dst = PgDestination::new(ep(&pg, "dst"));
+        dst.lock("p").unwrap();
+        dst.prepare("p", std::slice::from_ref(&b)).unwrap();
+        let mut pos = Position::start();
+        let mut n = 0;
+        loop {
+            let batch = src.read(&b, Mode::Full, &pos, 1).unwrap();
+            n += batch.changes.len();
+            dst.apply("p", b.scope(), &b, &batch.changes, &batch.next).unwrap();
+            pos = batch.next;
+            if batch.exhausted {
+                break;
+            }
+        }
+        assert_eq!(n, 3, "{key:?}");
+        let mut after: Option<Key> = None;
+        let mut scanned = 0;
+        loop {
+            let page = dst.scan(&b, after.as_ref(), 1).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            scanned += page.len();
+            after = Some(page.last().unwrap().key(&b.schema));
+        }
+        assert_eq!(scanned, 3, "{key:?}");
+        assert_eq!(
+            pg.table_digest("src", "SELECT * FROM moods"),
+            pg.table_digest("dst", "SELECT * FROM moods"),
+            "{key:?}"
+        );
+    }
+}
