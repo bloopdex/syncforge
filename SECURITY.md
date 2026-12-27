@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest release receives security fixes.
+Only the latest 4.x release receives security fixes. How fixes are handled: [maintenance policy](docs/project/MAINTENANCE.md).
 
 ## Reporting a vulnerability
 

@@ -88,8 +88,8 @@ transaction cannot share a session with apply transactions.
 **Cost accepted.** Reconcile is about 6% slower on integer keys. The cursor returns rows over the text protocol
 instead of the extended protocol. Text-key tables gain far more (6.5×, and the gain grows with table size).
 
-**Not yet done.** Only a database created with `C` collation, or an index declared `COLLATE "C"` on the key, lets
-PostgreSQL skip the one sort per run. `doctor` does not suggest that index yet for large
+**Not done** (not a committed item). Only a database created with `C` collation, or an index declared `COLLATE "C"` on the key, lets
+PostgreSQL skip the one sort per run. `doctor` does not suggest that index for large
 text-keyed tables.
 
 ## Cost of the pre-release correctness fixes (D10–D12) — 2026-12-27, paired, 100k rows

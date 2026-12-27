@@ -49,7 +49,9 @@ Out of scope: an attacker who controls the host, the configured databases, or th
 - `SYNCFORGE_FAILPOINT` exists for the test suite. Whoever can set the process environment can also make the
   process crash or fail. That is not a privilege escalation, but never set it in production.
 
-## Not yet provided (planned)
+## Not provided
+
+Neither is a committed roadmap item ([maintenance policy](project/MAINTENANCE.md)).
 
 - Secret-manager integrations (Vault, cloud KMS) beyond env/file references.
 - Signed release artifacts. Releases ship SHA-256 checksums.

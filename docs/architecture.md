@@ -1,7 +1,7 @@
 # SyncForge Architecture
 
-This document describes the system **as implemented in the current release**. Anything that is designed but not
-yet built is marked *(planned, vN)*. Design rationale lives in `docs/adr/`, the research behind it in
+This document describes the system **as implemented in the current release**. Everything described here is built;
+ideas assessed and not built are listed in `docs/project/MAINTENANCE.md`. Design rationale lives in `docs/adr/`, the research behind it in
 `docs/research/phase-0-research.md`, and the user-facing promises in `docs/guarantees.md`.
 
 ## 1. Vocabulary

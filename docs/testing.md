@@ -90,8 +90,12 @@ Other behavior with dedicated tests:
 | Where | OS | PostgreSQL |
 |---|---|---|
 | Development | Windows 11 x86_64 | 18.7 (portable binaries) |
-| CI (ubuntu-latest) | Ubuntu x86_64 | 18.7 (runner preinstalled) — 67 passed, 0 skipped (run 52095642117) |
-| CI (windows-latest) | Windows Server x86_64 | 17.12 (runner preinstalled) — 67 passed, 0 skipped (run 52095642117) |
+| CI (ubuntu-latest) | Ubuntu x86_64 | 18.7 (runner preinstalled) — 102 passed, 0 ignored at 4.0.0 (run 52128754641) |
+| CI (windows-latest) | Windows Server x86_64 | 17.12 (runner preinstalled) — 102 passed, 0 ignored at 4.0.0 (run 52128754641) |
+| Post-release (`verify-release`) | Ubuntu x86_64 and aarch64; macOS arm64 and Windows x86_64 (binary checks only) | 17 (service container): published binaries and image, real sync, `serve` (4.0.0: run 52142844540) |
+
+The connector documentation states PostgreSQL 12+ (14+ for `on_conflict: latest`, 16+ for bidirectional). Only the
+versions in this table are tested; older ones are expected to work from the features used, not tested.
 
 ## Defects found by these tests
 

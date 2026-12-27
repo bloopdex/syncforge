@@ -131,7 +131,8 @@ machine. The [benchmarks](docs/benchmarks.md) explain how to measure your own.
 
 4.0.0 completes the planned roadmap: full, incremental and CDC modes, transforms, conflict policies, concurrent
 streams, bidirectional PostgreSQL sync, a management API and a library API that is stable through 4.x. SyncForge
-is now in maintenance. Changes are in [CHANGELOG.md](CHANGELOG.md), the engineering record in the
+is now in maintenance: fixes and security releases for 4.x, no new features without evidence of need (the
+[maintenance policy](docs/project/MAINTENANCE.md)). Changes are in [CHANGELOG.md](CHANGELOG.md), the engineering record in the
 [project tracker](docs/project/PROGRESS.md) and the [completion handoff](docs/project/HANDOFF.md).
 
 ## Contributing and license
