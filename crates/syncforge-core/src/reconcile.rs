@@ -154,7 +154,7 @@ pub fn compare(
                 on_diff(Diff::ExtraInDestination, d_key.as_ref().unwrap())?;
             }
             Ordering::Equal => {
-                let s = transform.record(&source.next_record()?.unwrap());
+                let s = transform.record(source.next_record()?.unwrap());
                 let d = destination.next_record()?.unwrap();
                 rep.source_rows += 1;
                 rep.destination_rows += 1;

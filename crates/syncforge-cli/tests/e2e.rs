@@ -1138,3 +1138,45 @@ fn doctor_reports_source_destination_and_checkpoint_health() {
     assert!(String::from_utf8_lossy(&text.stdout).contains("FAIL publication sf_pub"));
     ok(&syncforge(&c, &["drop-slot"], None));
 }
+
+/// Pre-release review findings R1–R3: what a log or an incremental run cannot repair is refused until --resync.
+#[test]
+fn unrepairable_changes_are_refused_until_resync() {
+    let Some(env) = Env::new() else { return };
+    seed_cdc(&env, 30);
+    // R1: a stream added to a cdc pipeline after its snapshot would never get its existing rows.
+    let one = cdc_cfg().replace("      - source: public.lines\n", "");
+    let c = env.config(&one);
+    ok(&syncforge(&c, &["run"], None));
+    let c = env.config(&cdc_cfg());
+    let o = syncforge(&c, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("after its snapshot"), "{}", stderr(&o));
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    env.assert_equal("lines");
+    ok(&syncforge(&c, &["drop-slot"], None));
+
+    // R2: a rotated mask key; R3: rows written before the transform was recorded (lost state store).
+    let key = env.dir.path().join("mask.key");
+    std::fs::write(&key, "key one").unwrap();
+    env.pg.exec("dst", "DELETE FROM syncforge.checkpoints");
+    let c = env.config(&format!(
+        "{}    mask_key_file: mask.key\n",
+        incr_cfg(0).replace(
+            "soft_delete_column: deleted_at }",
+            "soft_delete_column: deleted_at, transform: { mask: { customer: hash } } }"
+        )
+    ));
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    std::fs::write(&key, "key two").unwrap();
+    let o = syncforge(&c, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("transform changed"), "{}", stderr(&o));
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    std::fs::remove_file(env.state()).unwrap();
+    let o = syncforge(&c, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("before SyncForge recorded"), "{}", stderr(&o));
+    ok(&syncforge(&c, &["run", "--resync"], None));
+    ok(&syncforge(&c, &["run"], None));
+}

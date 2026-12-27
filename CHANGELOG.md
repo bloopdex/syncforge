@@ -10,13 +10,14 @@ options, exit codes, `--json` output fields) are the public interface.
 - `mode: cdc` for PostgreSQL sources: a snapshot of every stream, then committed changes (inserts, updates,
   deletes, key changes) read from a logical replication slot with pgoutput. Whole source transactions are applied
   atomically in commit order, across streams. The slot is advanced only to a position the destination has
-  committed. New `cdc:` pipeline block (`publication`, optional `slot`). See docs/connectors.md and ADR-008.
+  committed. New `cdc:` pipeline block (`publication`, optional `slot`). A stream added to a cdc pipeline later is refused until `--resync`. See docs/connectors.md and ADR-008.
 - `syncforge drop-slot` removes a CDC pipeline's replication slot.
 - Schema-change detection: an `incremental` or `cdc` run that finds a new or retyped source column stops before
   reading, until `--resync` (or the old columns are listed under `columns:`).
 - Per-stream `transform:` with `filter` (rows that stop matching are deleted), `mask` (`hash`: keyed BLAKE3;
   `redact`: NULL) and `rename`, applied in every mode and by `reconcile`. Pipeline-level `mask_key_env` /
-  `mask_key_file`. A changed transform stops `incremental`/`cdc` runs until `--resync`.
+  `mask_key_file`. A changed transform or mask key stops `incremental`/`cdc` runs until `--resync`, as does a transform added to a
+  pipeline whose rows were synchronized before SyncForge recorded one (an upgrade from 1.x).
 - Conflict detection: per-stream `on_conflict: overwrite` (default) | `fail` | `dead_letter`. With detection,
   the destination keeps the hash of each row SyncForge writes, in the batch's transaction, and checks later
   changes against the current row under a lock. A row edited or deleted by someone else is never overwritten

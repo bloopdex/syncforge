@@ -502,6 +502,15 @@ fn record(
             Value::Null
         }));
     }
+    // Unchanged values are filled by looking the row up by key, so the key itself must be present.
+    if let Some(&i) = missing.iter().find(|i| b.schema.key.contains(i)) {
+        return Err(Error::schema(format!(
+            "stream {}: key column {} arrived without its value (an unchanged out-of-line value)",
+            b.scope(),
+            b.schema.columns[i].name
+        ))
+        .with_hint("set REPLICA IDENTITY FULL on the table so the log carries the whole old row"));
+    }
     Ok((Record { values }, missing))
 }
 

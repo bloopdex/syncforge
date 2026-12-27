@@ -135,3 +135,22 @@ differ (`WHERE row_hashes.row_hash <> EXCLUDED.row_hash`). The unchanged rerun w
 (`FOR UPDATE` writes each locked tuple), the hash lookup and decoding the current rows. It has not been broken
 down further. The lock stays: without it, an edit committed between the read and the upsert would be
 overwritten silently. Detection is opt-in.
+
+## 2.0.0 against 1.0.0 — 2026-12-27, paired, 100k rows
+
+The v1.0.0 bench binary (built from the tag) and the 2.0.0 candidate, run alternately on the same machine.
+
+| Scenario | 1.0.0 | 2.0.0 | change |
+|---|---|---|---|
+| full initial | 1.798 / 1.740 s | 1.742 / 1.778 s | within noise |
+| full unchanged rerun | 1.681 / 1.579 s | 1.569 / 1.692 s | within noise |
+| incremental initial | 1.707 / 1.733 / 1.791 / 1.731 / 1.778 s | 1.789 / 1.878 / 2.358 / 1.847 / 1.774 s | medians 1.733 → 1.847 s (+7%); high spread (one 2.36 s outlier). No per-row work was added on this path (per batch: one shared-pointer clone and a transform check), so not investigated further |
+| incremental 1% / none | 0.095 / 0.089 s · 0.090 / 0.078 s | 0.090 / 0.085 s · 0.078 / 0.075 s | within noise |
+| reconcile, first 2.0.0 candidate | 0.881 / 0.909 s | 0.979 / 0.930 s | +5–8% |
+| reconcile, after P3 | 0.913 / 0.896 / 0.928 s | 0.959 / 0.943 / 0.923 s | +2–4% |
+| PG → SQLite | 0.873 / 0.842 s | 0.945 / 0.804 s | within noise |
+
+**P3 — reconcile cloned every source row (fixed).** Applying the stream's transform in `compare` copied each
+source record, even with no transform. `Transform::record` now takes the record by value. The 2–4% that remains
+is close to the run-to-run spread and was not investigated further. Neither difference was judged to warrant work before
+release.

@@ -80,6 +80,11 @@ impl Transform {
         Ok((out, schema))
     }
 
+    /// An irreversible identifier of the hash-mask key, so a changed key is detected like a changed transform.
+    pub fn key_id(&self) -> Option<String> {
+        self.key.map(|k| blake3::hash(&k).to_hex()[..16].to_string())
+    }
+
     pub fn is_identity(&self) -> bool {
         self.filter.is_empty() && self.masks.is_empty()
     }
@@ -97,8 +102,7 @@ impl Transform {
     }
 
     /// The destination form of a source row (masks applied).
-    pub fn record(&self, r: &Record) -> Record {
-        let mut r = r.clone();
+    pub fn record(&self, mut r: Record) -> Record {
         for (i, mask) in &self.masks {
             let v = &mut r.values[*i];
             *v = match (mask, &v) {
@@ -123,7 +127,7 @@ impl Transform {
                 ..c.clone()
             },
             Op::Upsert => Change {
-                record: self.record(&c.record),
+                record: self.record(c.record.clone()),
                 ..c.clone()
             },
             Op::Delete => c.clone(),

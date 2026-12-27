@@ -4,7 +4,7 @@
 //! destination is transactional) → mirror the checkpoint in the state store. A crash between any two steps
 //! leaves the destination's checkpoint describing exactly the data it holds; the next run resumes from it.
 
-use crate::config::{Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy};
+use crate::config::{CdcConfig, Mode, OnConflict, OnInvalid, PipelineConfig, RetryPolicy};
 use crate::connector::{ApplyStats, Destination, Position, Source, StreamBinding};
 use crate::log::Logger;
 use crate::model::{Change, Key, Op, value_from_json};
@@ -252,9 +252,10 @@ impl Engine<'_> {
                 ..Default::default()
             };
             retries = 0;
-            let res = self
-                .check_columns(b, opts, &log)
-                .and_then(|_| self.sync_stream(run, b, opts, &log, &mut stats));
+            let res = self.check_columns(b, opts, &log).and_then(|columns| {
+                self.sync_stream(run, b, opts, &log, &mut stats)?;
+                self.save_columns(b, columns)
+            });
             if let Err(e) = &res {
                 log.error(
                     "stream failed",
@@ -282,7 +283,10 @@ impl Engine<'_> {
     /// Schema changes: incremental and cdc modes only copy rows that change, so a column that is new (or changed
     /// type) since the last run would be missing from every row copied before. Such a stream is refused until
     /// `--resync`. Full mode copies every row each run and needs no check.
-    fn check_columns(&mut self, b: &StreamBinding, opts: RunOptions, log: &Logger) -> Result<()> {
+    ///
+    /// Returns the column list to record once the run has succeeded (recording it earlier would let a failed
+    /// `--resync` leave it claiming rows that were never rewritten), or `None` when it is unchanged.
+    fn check_columns(&mut self, b: &StreamBinding, opts: RunOptions, log: &Logger) -> Result<Option<Vec<String>>> {
         let p = self.pipeline;
         let mut cur: Vec<String> = b
             .schema
@@ -290,12 +294,30 @@ impl Engine<'_> {
             .iter()
             .map(|c| format!("{}:{}", c.name, c.ty.name()))
             .collect();
-        // Rows already written carry the transform of their time, so a changed transform is a schema change too.
+        // Rows already written carry the transform of their time (and its mask key), so a changed transform is a
+        // schema change too.
         if !b.config.transform.is_empty() {
             let fp = blake3::hash(b.config.transform.fingerprint().as_bytes()).to_hex();
-            cur.push(format!("@transform:{}", &fp[..16]));
+            let key = self.out.transforms[b.index]
+                .key_id()
+                .map(|k| format!(":{k}"))
+                .unwrap_or_default();
+            cur.push(format!("@transform:{}{key}", &fp[..16]));
         }
         let prev = self.state.stream_columns(&p.name, b.scope())?;
+        // No record (an upgrade from 1.x, or a lost state store) but rows already written: they may predate the
+        // transform, and incremental modes would never rewrite them.
+        if prev.is_none() && !b.config.transform.is_empty() && p.mode != Mode::Full && !opts.resync {
+            let scope = if p.mode == Mode::Cdc { CDC_SCOPE } else { b.scope() };
+            if self.destination.read_checkpoint(&p.name, scope)?.is_some() {
+                return Err(Error::schema(format!(
+                    "stream {}: a transform is configured, but rows were synchronized before SyncForge recorded \
+                     one (an upgrade from 1.x, or a lost state store); they may not be transformed",
+                    b.scope()
+                ))
+                .with_hint("run with --resync once to rewrite every row with the transform"));
+            }
+        }
         if let Some(prev) = &prev
             && p.mode != Mode::Full
             && !opts.resync
@@ -330,10 +352,14 @@ impl Engine<'_> {
                 );
             }
         }
-        if prev.as_ref() != Some(&cur) {
-            self.state.save_stream_columns(&p.name, b.scope(), &cur)?;
+        Ok((prev.as_ref() != Some(&cur)).then_some(cur))
+    }
+
+    fn save_columns(&mut self, b: &StreamBinding, columns: Option<Vec<String>>) -> Result<()> {
+        match columns {
+            Some(c) => self.state.save_stream_columns(&self.pipeline.name, b.scope(), &c),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Decides where a stream resumes. For a transactional destination its checkpoint is the truth; the state
@@ -416,9 +442,29 @@ impl Engine<'_> {
             .cdc
             .as_ref()
             .ok_or_else(|| Error::internal("mode cdc without a cdc block"))?;
+        let mut columns = Vec::new();
         for b in bindings {
-            self.check_columns(b, opts, log)?;
+            columns.push(self.check_columns(b, opts, log)?);
         }
+        self.sync_cdc_log(run, cdc, bindings, opts, log, stats, outcomes)?;
+        for (b, c) in bindings.iter().zip(columns) {
+            self.save_columns(b, c)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_cdc_log(
+        &mut self,
+        run: i64,
+        cdc: &CdcConfig,
+        bindings: &[StreamBinding],
+        opts: RunOptions,
+        log: &Logger,
+        stats: &mut RunStats,
+        outcomes: &mut Vec<StreamOutcome>,
+    ) -> Result<()> {
+        let p = self.pipeline;
         let mut pos = match self.resolve_checkpoint(CDC_SCOPE, opts, log, stats)? {
             Some(s) => s,
             None => {
@@ -477,6 +523,22 @@ impl Engine<'_> {
         else {
             return Err(Error::state("malformed cdc checkpoint").with_hint("run with --resync to start over"));
         };
+        // The log only carries changes: a stream added after the snapshot would never get its existing rows.
+        // Every snapshotted stream has its full-mode checkpoint in the destination.
+        for b in bindings {
+            let snapshot = retry(&p.retry, log, "read checkpoint", &mut stats.retries, |_| {
+                self.destination.read_checkpoint(&p.name, b.scope())
+            })?;
+            if snapshot.is_none() {
+                return Err(Error::schema(format!(
+                    "stream {} was added to cdc pipeline {} after its snapshot, so its existing rows were never \
+                     copied",
+                    b.scope(),
+                    p.name
+                ))
+                .with_hint("run with --resync to take a new snapshot of every stream"));
+            }
+        }
         loop {
             let batch = retry(&p.retry, log, "read change log", &mut stats.retries, |_| {
                 self.source.cdc_read(cdc, bindings, &from, p.batch_size)
