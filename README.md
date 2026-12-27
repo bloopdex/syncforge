@@ -56,8 +56,9 @@ or cross-table atomicity, is listed just as plainly in [docs/guarantees.md](docs
 
 ## Quick start
 
-1. Download a binary from [Releases](https://github.com/bloopdex/syncforge/releases) (Linux x86_64 static,
-   Windows x86_64) and check it against `SHA256SUMS`, or build from source (`cargo build --release`, Rust 1.89+).
+1. Install it: a binary from [Releases](https://github.com/bloopdex/syncforge/releases) (Linux x86_64 and arm64
+   static, macOS Apple silicon, Windows x86_64) checked against `SHA256SUMS`, the container image
+   `ghcr.io/bloopdex/syncforge`, or `cargo install` (Rust 1.89+). See [installing](docs/install.md).
 2. Create the destination tables yourself: SyncForge never runs DDL on your tables. Each table needs a primary key
    or a unique index on the key.
 3. Write `syncforge.yaml`:
@@ -107,6 +108,7 @@ and deletes always win ([bidirectional sync](docs/configuration.md#bidirectional
 
 | | |
 |---|---|
+| [Installing](docs/install.md) | Release binaries, the container image, building from source |
 | [Configuration](docs/configuration.md) | Every field, default and validation rule |
 | [CLI](docs/cli.md) | Commands, options and exit codes |
 | [Management API](docs/api.md) | `syncforge serve`: run triggers, history and Prometheus metrics behind a token |

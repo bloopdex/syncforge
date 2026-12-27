@@ -1,8 +1,10 @@
 # Tag-driven release: pushing a v* tag
 #   1. checks that the tag equals the workspace version,
-#   2. builds the release binary for Linux (static musl) and Windows,
-#   3. smoke-tests each binary (version, every example configuration validates),
-#   4. publishes a GitHub release with the binaries and SHA256SUMS.
+#   2. builds the release binary for Linux x86_64 and arm64 (static musl), macOS arm64 and Windows x86_64,
+#   3. smoke-tests each binary on its own platform (version, every example configuration validates),
+#   4. publishes a GitHub release with the binaries and SHA256SUMS,
+#   5. builds the container image from the Linux binaries, smoke-tests it and pushes it to ghcr.io.
+# Run it by hand (workflow_dispatch) for a dry run: everything is built and smoke-tested, nothing is published.
 # CI runs the full test gates on the same tag.
 
 name: release
@@ -10,9 +12,10 @@ name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -24,6 +27,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             exe: ''
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            exe: ''
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: ''
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: .exe
@@ -33,15 +42,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: The tag must equal the workspace version
+      - name: Version
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME#v}"
           version="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
-          if [ "$tag" != "$version" ]; then
-            echo "tag $tag differs from the workspace version $version: bump Cargo.toml first"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "tag ${GITHUB_REF_NAME#v} differs from the workspace version $version: bump Cargo.toml first"
             exit 1
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -51,10 +60,10 @@ jobs:
         shell: bash
         run: |
           bin="target/${{ matrix.target }}/release/syncforge${{ matrix.exe }}"
-          "$bin" --version | grep -F "${GITHUB_REF_NAME#v}"
+          "$bin" --version | grep -F "$VERSION"
           for f in examples/*.yaml; do "$bin" validate --config "$f"; done
           mkdir -p dist
-          cp "$bin" "dist/syncforge-${GITHUB_REF_NAME#v}-${{ matrix.target }}${{ matrix.exe }}"
+          cp "$bin" "dist/syncforge-$VERSION-${{ matrix.target }}${{ matrix.exe }}"
       - uses: actions/upload-artifact@v7
         with:
           name: syncforge-${{ matrix.target }}
@@ -62,8 +71,11 @@ jobs:
 
   publish:
     name: publish
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
@@ -90,3 +102,50 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/syncforge-* dist/SHA256SUMS \
             --title "SyncForge $GITHUB_REF_NAME" --notes-file notes.md
+
+  container:
+    name: container image
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          pattern: syncforge-*-linux-musl
+          merge-multiple: true
+      - name: Build context
+        run: |
+          version="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir ctx
+          cp Dockerfile ctx/
+          cp "dist/syncforge-$version-x86_64-unknown-linux-musl" ctx/syncforge-amd64
+          cp "dist/syncforge-$version-aarch64-unknown-linux-musl" ctx/syncforge-arm64
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Smoke-test the image (both architectures)
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --load -t "syncforge:smoke-$arch" ctx
+            docker run --rm --platform "linux/$arch" "syncforge:smoke-$arch" --version | grep -F "$VERSION"
+            docker run --rm --platform "linux/$arch" -v "$PWD/examples:/work:ro" "syncforge:smoke-$arch" \
+              validate --config /work/postgres-full.yaml
+          done
+      - name: Log in to ghcr.io
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        if: github.ref_type == 'tag'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$image:$VERSION" -t "$image:latest" ctx

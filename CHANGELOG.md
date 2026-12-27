@@ -15,6 +15,8 @@ options, exit codes, `--json` output fields) are the public interface.
 - `syncforge serve`: a management API (ADR-012, docs/api.md). It shows run history and dead letters, starts runs,
   exposes Prometheus metrics (`/metrics`) and can run every pipeline on a schedule (`--every`). It needs a bearer
   token, and it listens on loopback unless `--allow-remote-plaintext` is given.
+- Packaging: release binaries for Linux arm64 (static) and macOS on Apple silicon, alongside Linux x86_64 and
+  Windows; a multi-arch container image `ghcr.io/bloopdex/syncforge` (distroless, non-root); docs/install.md.
 
 ### Changed
 - CDC: when the change log has nothing more, the checkpoint moves to the server's flushed WAL, so the slot no
