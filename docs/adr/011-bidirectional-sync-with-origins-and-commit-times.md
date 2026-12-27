@@ -55,17 +55,26 @@ Options considered:
 
 - Changes left out are counted as `superseded` in the run statistics; snapshot rows already in place are not.
 - A test in `conflict.rs` enumerates every pair of concurrent writes and deletes, at equal and unequal times,
-  starting from a shared row or from no row. For each pair it checks that the two sides converge.
+  starting from a shared row or from no row. For each pair it checks that the two sides converge. A second test
+  enumerates up to two changes per side in every interleaving and checks that the sides diverge only in the case
+  named under Consequences.
 
 ## Consequences
 
-- Two databases converge on every row under last-writer-wins, and a change is never sent back (no echo). The
+- Two databases converge under last-writer-wins whenever each side changes a key at most once per sync window,
+  or keeps writing it without deleting it, and a change is never sent back (no echo). The
   end-to-end test F24 shows both, and mutation runs show the test fails without the origin filter or without the
   own-writer check.
 - Updates lose to deletes regardless of time. Without tombstones that is the only rule that converges: if an
   update of a deleted row re-inserted it, A and B would disagree whenever the delete was later.
+- **Known limit:** when one side both deletes a key and writes it (re-inserts it, or deletes it after writing it)
+  while the other side also changes that key, within one sync window, the two sides can end up different. A row
+  that is absent cannot say whether it was deleted here or never existed, and recording deletes would need
+  triggers or tombstone tables, which ADR-004 rules out. `reconcile` reports such rows; deleting the row on the
+  side that should lose (or deleting and re-inserting it on the side that should win) brings them back together.
 - The winner is chosen by wall-clock commit time, so the two servers' clocks must be synchronized (NTP). With skew
-  `s`, a write up to `s` older can win. That is the usual last-writer-wins trade-off, and it is documented.
+  `s`, a write up to `s` older can win. Both sides compare the same two commit times, so they still pick the same
+  winner; skew changes which write wins, not whether the sides agree. That is the usual last-writer-wins trade-off, and it is documented.
 - Pairing, the first run of each direction, fills in rows only one side has. Rows that both sides have but that
   differ are left as they are and show up in `reconcile`. Writes during the pairing window can be missed in one
   direction, so pair while writes are quiet and reconcile afterwards.

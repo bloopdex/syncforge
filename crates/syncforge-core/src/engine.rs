@@ -259,6 +259,19 @@ impl Engine<'_> {
 
     fn run_inner(&mut self, run: i64, opts: RunOptions, outcomes: &mut Vec<StreamOutcome>) -> Result<()> {
         let p = self.pipeline;
+        // Config files are validated on load; a library caller building PipelineConfig by hand is checked here, because
+        // any other policy would make the pair overwrite or echo.
+        if p.cdc.as_ref().is_some_and(|c| c.bidirectional)
+            && let Some(s) = p
+                .streams
+                .iter()
+                .find(|s| s.on_conflict != OnConflict::Latest || s.delete_missing || !s.transform.is_empty())
+        {
+            return Err(Error::config(format!(
+                "stream {}: a bidirectional pipeline needs on_conflict: latest, no delete_missing and no transform",
+                s.source
+            )));
+        }
         let mut retries = 0;
         retry(&p.retry, &self.log, "lock", &mut retries, |_| {
             self.destination.lock(&p.name)
@@ -1425,5 +1438,60 @@ pipelines:
         assert!(r.error.as_deref().unwrap_or("").contains("panicked"), "{:?}", r.error);
         assert_eq!(state.runs.len(), 1);
         assert_eq!(state.runs[0].1, RunStatus::Failed);
+    }
+
+    /// Library callers bypass config validation: a hand-built bidirectional pipeline with another policy is refused
+    /// before anything is locked or written.
+    #[test]
+    fn a_bidirectional_pipeline_built_by_hand_needs_latest() {
+        let mut cfg = crate::config::parse(
+            "version: 1
+pipelines:
+  - name: p
+    source: { kind: postgres, url: \"postgres://u@h/a\", tls: disable }
+    destination: { kind: postgres, url: \"postgres://u@h/b\", tls: disable }
+    mode: cdc
+    cdc: { publication: pub, slot: s, bidirectional: true }
+    retry: { max_attempts: 1 }
+    streams:
+      - { source: t, key: [id] }
+",
+            std::path::Path::new("t.yaml"),
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let run = |cfg: &crate::config::Config| {
+            let mut dst = TextOrderedDst {
+                parallel: Some(Arc::default()),
+                ..Default::default()
+            };
+            let r = Engine::new(
+                &cfg.pipelines[0],
+                &mut Src(vec![1]),
+                &mut dst,
+                &mut MemoryState::default(),
+                Logger::new(Format::Text, Level::Error),
+            )
+            .run(RunOptions::default())
+            .unwrap();
+            (r, dst.parallel.unwrap().lock().unwrap().clone())
+        };
+        let refused = "a bidirectional pipeline needs on_conflict: latest";
+        let (r, _) = run(&cfg);
+        assert!(!r.error.as_deref().unwrap_or("").contains(refused), "{:?}", r.error);
+        for tamper in [
+            |s: &mut crate::config::StreamConfig| s.on_conflict = OnConflict::Overwrite,
+            |s: &mut crate::config::StreamConfig| s.delete_missing = true,
+        ] {
+            let mut bad = cfg.clone();
+            tamper(&mut bad.pipelines[0].streams[0]);
+            let (r, calls) = run(&bad);
+            assert_eq!(r.status, RunStatus::Failed);
+            assert!(r.error.as_deref().unwrap_or("").contains(refused), "{:?}", r.error);
+            assert!(calls.is_empty(), "nothing locked: {calls:?}");
+        }
+        cfg.pipelines[0].cdc.as_mut().unwrap().bidirectional = false;
+        cfg.pipelines[0].streams[0].on_conflict = OnConflict::Overwrite;
+        assert!(!run(&cfg).0.error.as_deref().unwrap_or("").contains(refused));
     }
 }

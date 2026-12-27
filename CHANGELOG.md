@@ -9,7 +9,8 @@ options, exit codes, `--json` output fields) are the public interface.
 ### Added
 - Bidirectional sync between two PostgreSQL databases (ADR-011): two cdc pipelines with `cdc: { bidirectional: true }`.
   Changes one direction applied are never sent back (replication origins; PostgreSQL 16+). Concurrent writes
-  converge to the later commit, deletes always win, and pairing fills in rows only one side has.
+  converge to the later commit, deletes always win, and pairing fills in rows only one side has. Known limit: a
+  key one side both deletes and writes while the other side changes it can diverge; `reconcile` reports it.
 - `on_conflict: latest` (mode cdc, PostgreSQL 14+ destination with `track_commit_timestamp = on`): the most recent
   write wins by commit time. Losing changes are counted as `superseded` in run reports.
 - `syncforge serve`: a management API (ADR-012, docs/api.md). It shows run history and dead letters, starts runs,
@@ -22,7 +23,7 @@ options, exit codes, `--json` output fields) are the public interface.
 - CDC: when the change log has nothing more, the checkpoint moves to the server's flushed WAL, so the slot no
   longer retains WAL of transactions that produced no rows (writes to unpublished tables).
 - **Library API is stable from 4.0** (ADR-013): types that will grow are `#[non_exhaustive]` and built with
-  constructors (`Change::upsert`/`delete`/`with_origin`, `ReadBatch::new`, `StreamBinding::new`, `Endpoint::new`,
+  constructors (`Change::upsert`/`delete`/`with_origin`, `Origin::new`, `ReadBatch::new`, `StreamBinding::new`, `Endpoint::new`,
   `StreamConfig::new`, `PipelineConfig::new`, `CdcConfig::new`) or `Default` plus field assignment (`Capabilities`,
   `ApplyStats`, `RunOptions`). Matches on `Mode`, `ErrorKind`, `Health`, `OnConflict` and similar need a `_` arm.
   New fields: `Change.origin`, `Capabilities.latest_wins`, `ApplyStats`/`RunStats.superseded`,

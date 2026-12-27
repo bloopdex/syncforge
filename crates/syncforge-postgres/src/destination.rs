@@ -42,8 +42,11 @@ pub struct PgDestination {
     /// Run locks held (the pipeline's, then one per stream), re-taken by a new connection.
     locked: Vec<String>,
     tables: HashMap<String, DestTable>,
-    /// With `on_conflict: latest`: the pipeline's replication origin (name, id), set up on every connection.
+    /// With `on_conflict: latest`: the pipeline's replication origin (name, id), created at prepare.
     origin: Option<(String, u32)>,
+    /// Writes go under the origin: set by the first apply, then on every new connection. Not at prepare, so that
+    /// `doctor` can check a pipeline while it runs (one origin can be in use by only one session).
+    origin_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +57,8 @@ struct DestTable {
     /// Native type of each synchronized json/jsonb column (None for other columns).
     json_native: Vec<Option<String>>,
     upsert_sql: String,
+    /// Inserts rows that are absent and leaves rows that are present (`on_conflict: latest`).
+    insert_sql: String,
     delete_sql: String,
     /// With conflict detection: locks and reads the current rows of a key-only payload.
     current_sql: Option<String>,
@@ -70,6 +75,7 @@ impl PgDestination {
             locked: Vec::new(),
             tables: HashMap::new(),
             origin: None,
+            origin_live: false,
         }
     }
 
@@ -89,7 +95,7 @@ impl PgDestination {
                     e
                 })?;
             }
-            if let Some((name, _)) = &self.origin {
+            if let Some((name, _)) = self.origin.as_ref().filter(|_| self.origin_live) {
                 c.execute("SELECT pg_replication_origin_session_setup($1)", &[name])
                     .map_err(|e| origin_error(pg_error(e, &self.ctx())))?;
             }
@@ -147,12 +153,32 @@ impl PgDestination {
                         .map_err(|e| origin_error(pg_error(e, ctx)))?
                         .get(0),
                 };
-                c.execute("SELECT pg_replication_origin_session_setup($1)", &[&name])
-                    .map_err(|e| origin_error(pg_error(e, ctx)))?;
                 Ok((name, id))
             })?;
         self.origin = Some(origin);
         Ok(())
+    }
+
+    /// Starts writing under the pipeline's origin, once per run; `client()` repeats it on every new connection.
+    fn origin_session(&mut self) -> Result<()> {
+        let Some((name, _)) = self.origin.clone().filter(|_| !self.origin_live) else {
+            return Ok(());
+        };
+        self.origin_live = true;
+        let fresh = self.client.as_ref().is_none_or(|c| c.is_closed());
+        let r = self.with_client(|c, ctx| {
+            if !fresh {
+                c.execute("SELECT pg_replication_origin_session_setup($1)", &[&name])
+                    .map_err(|e| origin_error(pg_error(e, ctx)))?;
+            }
+            Ok(())
+        });
+        if r.is_err() {
+            // Never keep a connection that might write without the origin.
+            self.origin_live = false;
+            self.client = None;
+        }
+        r
     }
 
     fn table(&self, b: &StreamBinding) -> Result<DestTable> {
@@ -190,7 +216,12 @@ fn origin_error(e: Error) -> Error {
              pg_replication_origin_session_setup(text) TO the destination role (docs/connectors.md)",
         )
     } else if e.message.contains("55006") {
-        e.with_hint("another session is writing under this pipeline's replication origin; is another runner active?")
+        // Usually our own previous connection, not yet gone from the server: retried like a lost connection.
+        let mut e = e.with_hint(
+            "another session is writing under this pipeline's replication origin; is another runner active?",
+        );
+        e.kind = ErrorKind::Connection;
+        e
     } else {
         e
     }
@@ -235,8 +266,9 @@ fn lossy(src: &Column, dst: &Column) -> Option<&'static str> {
     }
 }
 
-/// The upsert and delete statements of one stream, each taking one JSON array parameter (built at prepare).
-fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) -> (String, String) {
+/// The upsert, insert-if-absent and delete statements of one stream, each taking one JSON array parameter (built
+/// at prepare).
+fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) -> (String, String, String) {
     let tbl = &t.qualified;
     let cols: Vec<String> = b.schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
     let key_cols: Vec<String> = b.schema.key_names().iter().map(|k| quote_ident(k)).collect();
@@ -256,6 +288,15 @@ fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) 
             None => format!("r.{}", quote_ident(&c.name)),
         })
         .collect();
+    let insert = |conflict: &str| {
+        format!(
+            "INSERT INTO {tbl} ({c}) SELECT {sel} FROM jsonb_array_elements($1::text::jsonb) e, \
+             LATERAL jsonb_populate_record(NULL::{tbl}, e) r ON CONFLICT ({k}) {conflict}",
+            c = cols.join(", "),
+            sel = select.join(", "),
+            k = key_cols.join(", ")
+        )
+    };
     let upsert_sql = {
         let conflict = if non_key.is_empty() {
             "DO NOTHING".to_string()
@@ -278,13 +319,7 @@ fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) 
                 new.join(", ")
             )
         };
-        format!(
-            "INSERT INTO {tbl} ({c}) SELECT {sel} FROM jsonb_array_elements($1::text::jsonb) e, \
-             LATERAL jsonb_populate_record(NULL::{tbl}, e) r ON CONFLICT ({k}) {conflict}",
-            c = cols.join(", "),
-            sel = select.join(", "),
-            k = key_cols.join(", ")
-        )
+        insert(&conflict)
     };
     let delete_sql = {
         let on: Vec<String> = key_cols.iter().map(|k| format!("t.{k} = r.{k}")).collect();
@@ -293,7 +328,7 @@ fn statements(t: &TableInfo, json_native: &[Option<String>], b: &StreamBinding) 
             on.join(" AND ")
         )
     };
-    (upsert_sql, delete_sql)
+    (upsert_sql, insert("DO NOTHING"), delete_sql)
 }
 
 /// One JSON array element per change. json/jsonb destination columns carry the value's JSON *text* (read back with
@@ -370,7 +405,8 @@ fn check_conflicts(
 }
 
 /// `on_conflict: latest`: locks and reads the current rows of a segment's keys with their last writer and commit
-/// time, and returns the changes `conflict::latest_applies` lets through (ADR-011). Rows written earlier in this
+/// time, and returns the changes `conflict::latest_applies` lets through (ADR-011): those for rows present, then
+/// those for rows absent at the time of the read. Rows written earlier in this
 /// transaction (`written`) or under the pipeline's origin count as this pipeline's own.
 #[allow(clippy::too_many_arguments)]
 fn resolve_latest(
@@ -383,7 +419,7 @@ fn resolve_latest(
     origin: Option<u32>,
     written: &HashSet<(usize, String)>,
     ctx: &str,
-) -> Result<(Vec<Change>, u64)> {
+) -> Result<(Vec<Change>, Vec<Change>, u64)> {
     let n = types.len();
     let mut current = HashMap::new();
     for row in tx.query(latest_sql, &[&keys]).map_err(|e| pg_error(e, ctx))? {
@@ -403,17 +439,17 @@ fn resolve_latest(
         };
         current.insert(k, (r, writer));
     }
-    let (mut kept, mut superseded) = (Vec::new(), 0);
+    let (mut present, mut absent, mut superseded) = (Vec::new(), Vec::new(), 0);
     for c in seg {
         let cur = current.get(&c.record.key(&b.schema).hash_hex());
         if conflict::latest_applies(cur.map(|(r, w)| (r, *w)), c) {
-            kept.push(c.clone());
+            if cur.is_some() { &mut present } else { &mut absent }.push(c.clone());
         } else if cur.is_none_or(|(r, _)| *r != c.record) {
             // Left out and different from the row: a write that lost (not a snapshot row already in place).
             superseded += 1;
         }
     }
-    Ok((kept, superseded))
+    Ok((present, absent, superseded))
 }
 
 impl Destination for PgDestination {
@@ -536,7 +572,7 @@ impl Destination for PgDestination {
                     )));
                 }
             }
-            let (upsert_sql, delete_sql) = statements(&info, &json_native, b);
+            let (upsert_sql, insert_sql, delete_sql) = statements(&info, &json_native, b);
             let read_sql = |extra: &str, join: &str| {
                 let tbl = &info.qualified;
                 let cols: Vec<String> = b.schema.columns.iter().map(|c| text_expr("t", &c.name)).collect();
@@ -568,6 +604,7 @@ impl Destination for PgDestination {
                     types,
                     json_native,
                     upsert_sql,
+                    insert_sql,
                     delete_sql,
                     current_sql,
                     latest_sql,
@@ -625,6 +662,7 @@ impl Destination for PgDestination {
         changes: &[Change],
         checkpoint: &Position,
     ) -> Result<ApplyStats> {
+        self.origin_session()?;
         // Statements and payloads are built before the transaction opens.
         let mut stmts = Vec::new();
         for (s, op, seg) in segments(changes, bindings) {
@@ -647,6 +685,7 @@ impl Destination for PgDestination {
                     payload(b, &t.json_native, seg, true),
                     t.types.clone(),
                     t.json_native.clone(),
+                    t.insert_sql.clone(),
                 )
             });
             stmts.push((
@@ -666,21 +705,32 @@ impl Destination for PgDestination {
             let mut stats = ApplyStats::default();
             let mut written = HashSet::new();
             for (b, seg, op, sql, data, detect, latest) in &stmts {
-                if let Some((latest_sql, keys, types, json_native)) = latest {
-                    let (kept, superseded) =
+                if let Some((latest_sql, keys, types, json_native, insert_sql)) = latest {
+                    let (present, absent, superseded) =
                         resolve_latest(&mut tx, b, seg, latest_sql, keys, types, origin, &written, ctx)?;
+                    failpoint::hit("latest_resolved")?;
                     stats.superseded += superseded;
-                    if kept.is_empty() {
+                    let mut run = |sql: &str, kept: &[Change]| -> Result<u64> {
+                        if kept.is_empty() {
+                            return Ok(0);
+                        }
+                        let data = payload(b, json_native, kept, *op == Op::Delete);
+                        tx.execute(sql, &[&data]).map_err(|e| pg_error(e, ctx))
+                    };
+                    if *op == Op::Delete {
+                        stats.deleted += run(sql, &[present, absent].concat())?;
                         continue;
                     }
-                    let data = payload(b, json_native, &kept, *op == Op::Delete);
-                    let n = tx.execute(sql.as_str(), &[&data]).map_err(|e| pg_error(e, ctx))?;
-                    match op {
-                        Op::Upsert => {
-                            stats.upserted += n;
-                            written.extend(kept.iter().map(|c| (b.index, c.record.key(&b.schema).hash_hex())));
-                        }
-                        Op::Delete => stats.deleted += n,
+                    let key = |c: &Change| (b.index, c.record.key(&b.schema).hash_hex());
+                    stats.upserted += run(sql, &present)?;
+                    written.extend(present.iter().map(key));
+                    // A row absent when read was not locked: a local session may have inserted it since, later than
+                    // the source's commit, so it is kept and the change counts as superseded.
+                    let inserted = run(insert_sql, &absent)?;
+                    stats.upserted += inserted;
+                    stats.superseded += absent.len() as u64 - inserted;
+                    if inserted == absent.len() as u64 {
+                        written.extend(absent.iter().map(key));
                     }
                     continue;
                 }

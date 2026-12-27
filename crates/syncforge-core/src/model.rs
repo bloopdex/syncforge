@@ -395,11 +395,18 @@ pub enum Op {
 /// Where and when a CDC change was made at the source, for resolving conflicts between two writable databases
 /// (`on_conflict: latest`, ADR-011).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Origin {
     /// Commit time of the source transaction, in microseconds since the Unix epoch.
     pub committed_us: i64,
     /// The source inserted the row (or moved it to a new key), rather than updating an existing one.
     pub inserted: bool,
+}
+
+impl Origin {
+    pub fn new(committed_us: i64, inserted: bool) -> Origin {
+        Origin { committed_us, inserted }
+    }
 }
 
 /// One operation on one record of one stream. For deletes, only the key columns are meaningful. Built with

@@ -300,18 +300,7 @@ impl PgSource {
                 Message::Insert { rel, new } => {
                     if let Some(r) = relation(&rels, rel)? {
                         let (record, missing) = record(bindings, r, &new, None)?;
-                        txn.push((
-                            change(
-                                r,
-                                Op::Upsert,
-                                record,
-                                Origin {
-                                    committed_us,
-                                    inserted: true,
-                                },
-                            ),
-                            missing,
-                        ));
+                        txn.push((change(r, Op::Upsert, record, Origin::new(committed_us, true)), missing));
                     }
                 }
                 Message::Update { rel, old, new } => {
@@ -324,47 +313,20 @@ impl PgSource {
                             let (old_rec, _) = record_key_only(bindings, r, old)?;
                             if old_rec.key(&b.schema) != record.key(&b.schema) {
                                 txn.push((
-                                    change(
-                                        r,
-                                        Op::Delete,
-                                        old_rec,
-                                        Origin {
-                                            committed_us,
-                                            inserted: false,
-                                        },
-                                    ),
+                                    change(r, Op::Delete, old_rec, Origin::new(committed_us, false)),
                                     Vec::new(),
                                 ));
                                 moved = true;
                             }
                         }
-                        txn.push((
-                            change(
-                                r,
-                                Op::Upsert,
-                                record,
-                                Origin {
-                                    committed_us,
-                                    inserted: moved,
-                                },
-                            ),
-                            missing,
-                        ));
+                        txn.push((change(r, Op::Upsert, record, Origin::new(committed_us, moved)), missing));
                     }
                 }
                 Message::Delete { rel, old } => {
                     if let Some(r) = relation(&rels, rel)? {
                         let (old_rec, _) = record_key_only(bindings, r, &old)?;
                         txn.push((
-                            change(
-                                r,
-                                Op::Delete,
-                                old_rec,
-                                Origin {
-                                    committed_us,
-                                    inserted: false,
-                                },
-                            ),
+                            change(r, Op::Delete, old_rec, Origin::new(committed_us, false)),
                             Vec::new(),
                         ));
                     }

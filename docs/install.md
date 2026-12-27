@@ -36,11 +36,15 @@ The working directory is `/work`. Mount the configuration there; the state store
 mount must be writable by uid 65532.
 
 ```sh
-docker run --rm -v "$PWD:/work" -e SRC_PW -e DST_PW ghcr.io/bloopdex/syncforge:4.0.0 run
-docker run -d --name syncforge -p 127.0.0.1:7878:7878 -v "$PWD:/work" -e SRC_PW -e DST_PW -e SF_API_TOKEN \
+docker run --rm --init -v "$PWD:/work" -e SRC_PW -e DST_PW ghcr.io/bloopdex/syncforge:4.0.0 run
+docker run -d --init --name syncforge -p 127.0.0.1:7878:7878 -v "$PWD:/work" -e SRC_PW -e DST_PW -e SF_API_TOKEN \
   ghcr.io/bloopdex/syncforge:4.0.0 serve --listen 0.0.0.0:7878 --allow-remote-plaintext \
   --token-env SF_API_TOKEN --every 5m
 ```
+
+`--init` (compose: `init: true`) runs a minimal init as PID 1, so `docker stop` ends SyncForge at once instead of
+after the 10-second timeout: a process that is PID 1 itself ignores SIGTERM. Stopping mid-run is safe; the next
+run resumes from the last committed batch.
 
 The second example lets the API listen on the container's own interface; the published port is bound to the
 host's loopback, so the token still never leaves the host unencrypted (see [the API](api.md#exposing-it)).

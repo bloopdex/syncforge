@@ -1433,6 +1433,52 @@ fn bidirectional_pair_converges_without_echo() {
         "{ab} {ba}"
     );
 
+    // A row B inserts after A→B read it as absent, but before A→B writes it: B's later insert is kept.
+    env.pg
+        .exec("src", "INSERT INTO orders (id, customer) VALUES (700000, 'A')");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syncforge"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["--json", "run", "--pipeline", "a_to_b"])
+        .env("SYNCFORGE_FAILPOINT", "latest_resolved:pause")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("failpoint latest_resolved: paused") {
+        line.clear();
+        let n = std::io::BufRead::read_line(&mut err, &mut line).unwrap();
+        assert!(n > 0, "the run ended before reaching the failpoint");
+    }
+    env.pg
+        .exec("dst", "INSERT INTO orders (id, customer) VALUES (700000, 'B')");
+    // The paused run is writing under its origin; doctor still checks the pipeline without a false failure.
+    let o = syncforge(&cfg, &["--json", "doctor"], None);
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(
+        doc.as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["findings"].as_array().unwrap())
+            .all(|f| f["health"] != "fail"),
+        "{doc}"
+    );
+    drop(child.stdin.take());
+    let o = child.wait_with_output().unwrap();
+    let r = ok(&o);
+    assert_eq!(r[0]["stats"]["superseded"], 1, "{r}");
+    run_both(&cfg);
+    env.assert_equal("orders");
+    assert_eq!(
+        env.pg
+            .scalar_text("src", "SELECT customer FROM orders WHERE id = 700000")
+            .as_deref(),
+        Some("B")
+    );
+
     // One-way policies on the same pair are refused where they cannot work.
     let sqlite = env.dir.path().join("d.db").display().to_string().replace('\\', "/");
     let c = env.config(&format!(

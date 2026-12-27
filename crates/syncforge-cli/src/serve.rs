@@ -29,6 +29,8 @@ struct Shared {
     token: Secret,
     /// Pipelines with a run in progress in this process.
     running: Mutex<HashSet<String>>,
+    /// One connection for every request: opening the store runs its integrity check.
+    state: Mutex<SqliteState>,
 }
 
 /// A pipeline marked as running until dropped, also when the run panics.
@@ -87,7 +89,7 @@ pub fn serve(cfg: Config, log: Logger, o: Options) -> Result<()> {
             .with_hint("generate one, e.g. `openssl rand -hex 32`"));
     }
     // Fail now, not at the first request, if the state store is unusable.
-    SqliteState::open(&cfg.state)?;
+    let state = Mutex::new(SqliteState::open(&cfg.state)?);
     let server = Server::http(o.listen).map_err(|e| Error::config(format!("cannot listen on {}: {e}", o.listen)))?;
     log.info("management API listening", &[("address", o.listen.to_string().into())]);
     let shared = Arc::new(Shared {
@@ -95,6 +97,7 @@ pub fn serve(cfg: Config, log: Logger, o: Options) -> Result<()> {
         log: log.clone(),
         token: o.token,
         running: Mutex::new(HashSet::new()),
+        state,
     });
     if let Some(every) = o.every {
         let s = Arc::clone(&shared);
@@ -181,7 +184,7 @@ fn route(shared: &Arc<Shared>, req: &Request) -> (u16, &'static str, String) {
         (Method::Get, ["v1", "pipelines", name, "runs"]) => match limit {
             Err(e) => return e,
             Ok(n) => state(shared)
-                .and_then(|s| s.runs(Some(name), n))
+                .runs(Some(name), n)
                 .map(|r| (200, JSON, json!(r.iter().map(run_json).collect::<Vec<_>>()).to_string())),
         },
         (Method::Post, ["v1", "pipelines", name, "runs"]) => {
@@ -200,7 +203,7 @@ fn route(shared: &Arc<Shared>, req: &Request) -> (u16, &'static str, String) {
         }
         (Method::Get, ["v1", "pipelines", name, "dead-letters"]) => match limit {
             Err(e) => return e,
-            Ok(n) => state(shared).and_then(|s| s.dead_letters(name, n)).map(|r| {
+            Ok(n) => state(shared).dead_letters(name, n).map(|r| {
                 (
                     200,
                     JSON,
@@ -216,8 +219,8 @@ fn route(shared: &Arc<Shared>, req: &Request) -> (u16, &'static str, String) {
     })
 }
 
-fn state(shared: &Shared) -> Result<SqliteState> {
-    SqliteState::open(&shared.cfg.state)
+fn state(shared: &Shared) -> std::sync::MutexGuard<'_, SqliteState> {
+    shared.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn is_running(shared: &Shared, name: &str) -> bool {
@@ -229,7 +232,7 @@ fn is_running(shared: &Shared, name: &str) -> bool {
 }
 
 fn pipelines(shared: &Shared) -> Result<serde_json::Value> {
-    let s = state(shared)?;
+    let s = state(shared);
     let mut out = Vec::new();
     for p in &shared.cfg.pipelines {
         out.push(json!({
@@ -249,11 +252,15 @@ type Pick<'a> = dyn Fn(&str, &Option<RunRow>, &Option<RunRow>) -> Option<f64> + 
 /// Prometheus text format. Every value but `running` comes from the state store, so it survives restarts and
 /// covers runs started by `syncforge run` too.
 fn metrics(shared: &Shared) -> Result<String> {
-    let s = state(shared)?;
+    let s = state(shared);
     let mut last: Vec<(&str, Option<RunRow>, Option<RunRow>)> = Vec::new();
     for p in &shared.cfg.pipelines {
-        last.push((&p.name, s.runs(Some(&p.name), 1)?.pop(), s.last_succeeded(&p.name)?));
+        // The latest finished run: a run in progress has no outcome yet. Abandoned runs are closed when the next
+        // one starts, so at most the latest is still running.
+        let finished = s.runs(Some(&p.name), 2)?.into_iter().find(|r| r.status != "running");
+        last.push((&p.name, finished, s.last_succeeded(&p.name)?));
     }
+    drop(s);
     let mut out = String::new();
     let mut family = |name: &str, help: &str, values: Vec<(String, f64)>| {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
@@ -279,16 +286,13 @@ fn metrics(shared: &Shared) -> Result<String> {
     );
     family(
         "syncforge_last_run_succeeded",
-        "1 if the latest recorded run succeeded, 0 otherwise.",
+        "1 if the latest finished run succeeded, 0 otherwise.",
         per(&|_, l, _| l.as_ref().map(|r| f64::from(u8::from(r.status == "succeeded")))),
     );
     family(
         "syncforge_last_run_timestamp_seconds",
-        "When the latest recorded run finished (or started, while it runs).",
-        per(&|_, l, _| {
-            l.as_ref()
-                .and_then(|r| at(&r.finished_at).or(at(&Some(r.started_at.clone()))))
-        }),
+        "When the latest finished run finished.",
+        per(&|_, l, _| l.as_ref().and_then(|r| at(&r.finished_at))),
     );
     family(
         "syncforge_last_run_duration_seconds",
@@ -315,7 +319,7 @@ fn metrics(shared: &Shared) -> Result<String> {
     }
     family(
         "syncforge_last_run_rows",
-        "Row counts of the latest recorded run, by kind.",
+        "Row counts of the latest finished run, by kind.",
         rows,
     );
     Ok(out)
@@ -332,5 +336,46 @@ mod tests {
         assert!(!same(b"abc", b"abcd"));
         assert_eq!(query_param("limit=5&resync=true", "resync"), Some("true"));
         assert_eq!(query_param("limit=5", "resync"), None);
+    }
+
+    /// A run in progress has no outcome: the last-run metrics keep showing the latest finished run.
+    #[test]
+    fn metrics_report_the_latest_finished_run() {
+        use syncforge_core::log::{Format, Level};
+        use syncforge_core::state::{RunStats, RunStatus, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = syncforge_core::config::parse(
+            "version: 1
+state: s.db
+pipelines:
+  - name: p
+    source: { kind: postgres, url: \"postgres://u@h/a\", tls: disable }
+    destination: { kind: sqlite, path: d.db }
+    mode: full
+    streams: [{ source: t }]
+",
+            &dir.path().join("c.yaml"),
+            dir.path(),
+        )
+        .unwrap();
+        let mut store = SqliteState::open(&cfg.state).unwrap();
+        let shared = Shared {
+            log: Logger::new(Format::Text, Level::Error),
+            token: Secret::new("x"),
+            running: Mutex::default(),
+            state: Mutex::new(SqliteState::open(&cfg.state).unwrap()),
+            cfg,
+        };
+        let run = store.start_run("p", "full").unwrap();
+        store
+            .finish_run(run, RunStatus::Succeeded, &RunStats::default(), None)
+            .unwrap();
+        store.start_run("p", "full").unwrap();
+        let m = metrics(&shared).unwrap();
+        assert!(m.contains("syncforge_last_run_succeeded{pipeline=\"p\"} 1"), "{m}");
+        assert!(
+            m.contains("syncforge_last_run_timestamp_seconds{pipeline=\"p\"}"),
+            "{m}"
+        );
     }
 }

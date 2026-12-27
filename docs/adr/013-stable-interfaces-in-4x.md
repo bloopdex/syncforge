@@ -25,11 +25,11 @@ Two questions:
   `log`, `secret`, and `Error`/`ErrorKind`.
 
 **How it grows:** minor releases only add.
-- Types that will gain fields or variants are `#[non_exhaustive]`. Structs: `Change`, `ReadBatch`,
+- Types that will gain fields or variants are `#[non_exhaustive]`. Structs: `Change`, `Origin`, `ReadBatch`,
   `StreamBinding`, `Capabilities`, `ApplyStats`, `Finding`, `RunOptions`, `RunReport`, `StreamOutcome`,
   `RunStats`, `DeadLetter`, `StreamReport`, and the configuration structs. Enums: `ErrorKind`, `Health`, `Mode`,
-  `OnConflict`, `OnInvalid`, `RunStatus`, `Diff`, `Mask`, `Test`.
-- They are built with constructors (`Change::upsert`, `ReadBatch::new`, `StreamBinding::new`,
+  `OnConflict`, `OnInvalid`, `RunStatus`, `Diff`, `Mask`, `Test`, `Writer`.
+- They are built with constructors (`Change::upsert`, `Origin::new`, `ReadBatch::new`, `StreamBinding::new`,
   `Endpoint::new`, `StreamConfig::new`, `PipelineConfig::new`, `CdcConfig::new`) or with `Default` plus field
   assignment (`Capabilities`, `ApplyStats`, `RunOptions`).
 - Some types stay exhaustive on purpose: `Op`, `LogicalType`, `Value`, `TlsMode`, and the plain data structs

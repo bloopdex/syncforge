@@ -155,11 +155,15 @@ How conflicts resolve:
   goes to the same row on both sides;
 - **deletes always win**: a delete applies even over a later update, and an update of a row the other side
   deleted is dropped. Without tombstones this is the only rule under which both sides agree;
+- **known limit**: if one side deletes a row *and* writes it (re-inserts it, or deletes it after an update)
+  while the other side also changes it, before the changes arrive, the sides can end up different. `reconcile`
+  lists such rows; delete the row on the side that should lose to bring them back together;
 - the first run of each direction (pairing) only fills in rows the destination lacks; rows both sides have but
   that differ are left as they are, and `reconcile` lists them. Pair while writes are quiet, then reconcile.
 
 Changes that lost are counted as `superseded` in the run report. Commit times are wall-clock times, so keep both
-servers' clocks synchronized (NTP): with skew `s`, a write up to `s` older can win. A pair is exactly two
+servers' clocks synchronized (NTP): with skew `s`, a write up to `s` older can win (both sides still agree on
+which). A pair is exactly two
 databases: changes are not forwarded to a third.
 
 `on_conflict: latest` can also be used alone in a one-way cdc pipeline, when people edit the destination: their

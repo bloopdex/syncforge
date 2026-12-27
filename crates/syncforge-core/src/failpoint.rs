@@ -1,6 +1,7 @@
 //! Fault injection for crash and failure tests. Inactive unless `SYNCFORGE_FAILPOINT` is set, e.g.
 //! `after_apply:exit:3` (exit the process abruptly at the 3rd hit of `after_apply`), `before_apply:error:1`
-//! (one transient connection error). The process exit skips every destructor and commit, like a crash or kill.
+//! (one transient connection error), `latest_resolved:pause` (wait for a line on stdin). The process exit skips
+//! every destructor and commit, like a crash or kill.
 
 use crate::{Error, ErrorKind, Result};
 use std::sync::Mutex;
@@ -50,6 +51,11 @@ pub fn hit(name: &str) -> Result<()> {
                 std::process::exit(CRASH_EXIT_CODE);
             }
             "panic" => panic!("failpoint {name}"),
+            // Holds the process at this point until a line (or EOF) arrives on stdin, so a test can act in between.
+            "pause" => {
+                eprintln!("failpoint {name}: paused");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             "error" => {
                 return Err(Error::new(
                     ErrorKind::Connection,

@@ -33,6 +33,7 @@ pub fn latest(b: &StreamBinding) -> bool {
 
 /// Who last wrote a destination row, for [`latest_applies`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Writer {
     /// This pipeline (its replication origin, or earlier in the same batch).
     Us,
@@ -265,5 +266,87 @@ mod tests {
             Some((&r, Writer::Other(Some(9)))),
             &c(Op::Delete, 1, at(1, false))
         ));
+    }
+
+    /// The boundary of the guarantee above (ADR-011): with up to two writes per side before the exchange, the
+    /// sides diverge only when one side both deleted the key and wrote it (in either order). Without tombstones
+    /// for local deletes, no rule can tell "deleted here" from "never here" in those cases.
+    #[test]
+    fn latest_diverges_only_when_a_side_deletes_and_writes_the_same_key() {
+        use crate::model::Origin;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum W {
+            Write,
+            Delete,
+        }
+        type Side = Option<(Record, Writer)>;
+        fn local(side: &mut Side, ops: &[(W, i64, i64)]) -> Vec<Change> {
+            let mut out = Vec::new();
+            for &(w, t, v) in ops {
+                let at = |inserted| Origin {
+                    committed_us: t,
+                    inserted,
+                };
+                match w {
+                    W::Write => {
+                        let inserted = side.is_none();
+                        *side = Some((row(v), Writer::Other(Some(t))));
+                        out.push(change(Op::Upsert, v).with_origin(at(inserted)));
+                    }
+                    W::Delete => {
+                        if side.take().is_some() {
+                            out.push(change(Op::Delete, 0).with_origin(at(false)));
+                        }
+                    }
+                }
+            }
+            out
+        }
+        fn receive(side: &mut Side, changes: Vec<Change>) {
+            for c in changes {
+                if latest_applies(side.as_ref().map(|(r, w)| (r, *w)), &c) {
+                    *side = (c.op == Op::Upsert).then(|| (c.record.clone(), Writer::Us));
+                }
+            }
+        }
+        let mut seqs: Vec<Vec<W>> = vec![vec![]];
+        for a in [W::Write, W::Delete] {
+            seqs.push(vec![a]);
+            for b in [W::Write, W::Delete] {
+                seqs.push(vec![a, b]);
+            }
+        }
+        let (mut cases, mut diverged) = (0, 0);
+        for start in [Some(7), None] {
+            for sa in &seqs {
+                for sb in &seqs {
+                    // Every interleaving of the two sides' commit times.
+                    let n = sa.len() + sb.len();
+                    for mask in (0u32..1 << n).filter(|m| m.count_ones() as usize == sa.len()) {
+                        let times = |mine: bool| (1..=n as i64).filter(move |t| (mask >> (t - 1) & 1 == 1) == mine);
+                        let ops = |s: &[W], mine, base| -> Vec<(W, i64, i64)> {
+                            s.iter().zip(times(mine)).map(|(w, t)| (*w, t, base + t)).collect()
+                        };
+                        let (oa, ob) = (ops(sa, true, 10), ops(sb, false, 20));
+                        let mut a: Side = start.map(|v| (row(v), Writer::Other(Some(0))));
+                        let mut b: Side = start.map(|v| (row(v), Writer::Us));
+                        let (ca, cb) = (local(&mut a, &oa), local(&mut b, &ob));
+                        receive(&mut b, ca);
+                        receive(&mut a, cb);
+                        cases += 1;
+                        if a.map(|(r, _)| r) != b.map(|(r, _)| r) {
+                            diverged += 1;
+                            let deletes_and_writes = |s: &[W]| s.contains(&W::Delete) && s.contains(&W::Write);
+                            assert!(
+                                deletes_and_writes(sa) || deletes_and_writes(sb),
+                                "unexpected divergence: start {start:?}, A {oa:?}, B {ob:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The boundary is real (not vacuous), and most interleavings still converge.
+        assert!(diverged > 0 && diverged * 3 < cases, "{diverged} of {cases}");
     }
 }

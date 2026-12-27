@@ -84,7 +84,7 @@ The essentials:
 **Source**
 - `discover` resolves a stream's columns, types and key, and refuses what it cannot read faithfully. `read`
   returns changes after an opaque `Position` that only the connector interprets. Build changes with `Change::upsert` and
-  `Change::delete`; a change-log source adds `.with_origin(Origin { committed_us, inserted })`, the source commit
+  `Change::delete`; a change-log source adds `.with_origin(Origin::new(committed_us, inserted))`, the source commit
   time and whether the row was inserted, which `on_conflict: latest` needs. `scan` serves reconciliation
   and the delete sweep, in canonical key order. A source must not modify anything.
 - Optional: `cdc_start`, `cdc_read`, `cdc_drop` for `mode: cdc` (ADR-008), and `diagnose` for `syncforge doctor`.

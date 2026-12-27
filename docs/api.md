@@ -51,11 +51,11 @@ scraped, so they also cover runs started by `syncforge run` or `run --every`, an
 |---|---|
 | `syncforge_info{version}` | Always 1 |
 | `syncforge_pipeline_running` | 1 while a run started by this server is in progress |
-| `syncforge_last_run_succeeded` | 1 if the latest recorded run succeeded |
-| `syncforge_last_run_timestamp_seconds` | When the latest run finished (or started, while it runs) |
+| `syncforge_last_run_succeeded` | 1 if the latest finished run succeeded (a run in progress does not count) |
+| `syncforge_last_run_timestamp_seconds` | When the latest finished run finished |
 | `syncforge_last_run_duration_seconds` | Duration of the latest finished run |
 | `syncforge_last_success_timestamp_seconds` | When the latest successful run finished: alert on its age |
-| `syncforge_last_run_rows{kind}` | The latest run's `records_read`, `upserted`, `deleted`, `dead_lettered`, `superseded` |
+| `syncforge_last_run_rows{kind}` | The latest finished run's `records_read`, `upserted`, `deleted`, `dead_lettered`, `superseded` |
 
 Prometheus scrape configuration:
 

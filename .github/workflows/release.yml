@@ -4,7 +4,8 @@
 #   3. smoke-tests each binary on its own platform (version, every example configuration validates),
 #   4. publishes a GitHub release with the binaries and SHA256SUMS,
 #   5. builds the container image from the Linux binaries, smoke-tests it and pushes it to ghcr.io.
-# Run it by hand (workflow_dispatch) for a dry run: everything is built and smoke-tested, nothing is published.
+# Run it by hand (workflow_dispatch, from any branch or tag) for a dry run: everything is built and smoke-tested,
+# nothing is published. Only a tag push publishes.
 # CI runs the full test gates on the same tag.
 
 name: release
@@ -71,7 +72,7 @@ jobs:
 
   publish:
     name: publish
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -105,7 +106,9 @@ jobs:
 
   container:
     name: container image
-    needs: build
+    # After publish, so a failed release never leaves an image behind; still runs when publish is skipped (dry run).
+    needs: [build, publish]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -136,14 +139,14 @@ jobs:
               validate --config /work/postgres-full.yaml
           done
       - name: Log in to ghcr.io
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker buildx build --platform linux/amd64,linux/arm64 --push \
