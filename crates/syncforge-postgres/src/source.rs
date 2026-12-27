@@ -3,14 +3,14 @@
 
 use crate::catalog::{self, TableInfo, is_temporal_or_int, text_expr};
 use crate::conn::{Conn, TextRow};
-use crate::{collated, orderable_key, quote_ident, quote_literal, value_from_text};
+use crate::{collated, orderable_key, pg_error, quote_ident, quote_literal, value_from_text};
 use serde_json::{Map, json};
 use std::collections::HashMap;
 use syncforge_core::config::{Endpoint, Mode, StreamConfig};
 use syncforge_core::connector::{Position, ReadBatch, Source, StreamBinding};
-use syncforge_core::engine::key_from_position;
+use syncforge_core::engine::{key_from_position, malformed_checkpoint};
 use syncforge_core::model::{Change, Column, Key, LogicalType, Op, Record, Schema, value_from_json, value_to_json};
-use syncforge_core::{Error, Result};
+use syncforge_core::{Error, ErrorKind, Result};
 
 pub struct PgSource {
     conn: Conn,
@@ -206,6 +206,23 @@ impl Source for PgSource {
             && let Some(c) = stored.get("cursor")
         {
             let t = self.table(b)?;
+            key_from_position(b, stored.get("key"))?;
+            if let Some(col) = &t.cursor {
+                // Parse the stored cursor exactly as `read` will, so a bad one is a checkpoint error, not a record error.
+                let probe = format!(
+                    "SELECT (jsonb_populate_record(NULL::{}, {}::jsonb)).{}",
+                    t.info.qualified,
+                    quote_literal(&json!({ col.name.clone(): c }).to_string()),
+                    quote_ident(&col.name)
+                );
+                self.conn.close_portal();
+                self.conn
+                    .with(|cl, ctx| cl.simple_query(&probe).map(drop).map_err(|e| pg_error(e, ctx)))
+                    .map_err(|e| match e.kind {
+                        ErrorKind::InvalidRecord => malformed_checkpoint(b, "cursor"),
+                        _ => e,
+                    })?;
+            }
             // Re-read the window in which transactions may still have been committing (H2).
             return Ok(Position(
                 json!({"cursor": c, "key": null, "rewind_secs": t.rewind_secs}),

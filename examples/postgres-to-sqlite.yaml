@@ -1,0 +1,18 @@
+# Keep a local SQLite file in step with a PostgreSQL table, e.g. for an offline tool or a test fixture.
+# The SQLite file and its tables must already exist: SyncForge never creates or alters tables.
+version: 1
+
+pipelines:
+  - name: catalog-to-sqlite
+    source:
+      kind: postgres
+      url: postgres://reader@localhost/catalog
+      password_env: CATALOG_PASSWORD
+    destination:
+      kind: sqlite
+      path: ./catalog.db
+    mode: full
+    streams:
+      - source: public.products
+        destination: products # SQLite has no schemas
+        delete_missing: true

@@ -1,0 +1,24 @@
+# Mirror two tables from one PostgreSQL database to another, copying everything on each run.
+# Rows that disappear from the source are deleted from the destination only because `delete_missing` is on.
+version: 1
+state: .syncforge/state.db # run history, checkpoints and dead letters (relative to this file)
+
+pipelines:
+  - name: shop-mirror
+    source:
+      kind: postgres
+      url: postgres://sync_reader@db-primary.internal:5432/shop # never put a password in the URL
+      password_env: SHOP_SOURCE_PASSWORD # or: password_file: /run/secrets/shop_source
+      tls: verify-full # default; `require` encrypts without verifying, `disable` only for local tests
+    destination:
+      kind: postgres
+      url: postgres://sync_writer@db-replica.internal:5432/shop_copy
+      password_env: SHOP_DEST_PASSWORD
+    mode: full
+    batch_size: 1000
+    streams:
+      - source: public.customers
+        delete_missing: true
+      - source: public.orders
+        destination: public.orders_copy
+        columns: [id, customer_id, status, total, placed_at]

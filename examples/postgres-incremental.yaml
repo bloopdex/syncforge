@@ -1,0 +1,28 @@
+# Copy only rows changed since the last run, using an `updated_at` column, every five minutes:
+#   syncforge run --config postgres-incremental.yaml --every 5m
+# Deletions must be soft deletes (a flag column) in this mode; see docs/guarantees.md.
+version: 1
+
+pipelines:
+  - name: tickets
+    source:
+      kind: postgres
+      url: postgres://sync_reader@support-db.internal/support
+      password_file: /run/secrets/support_reader
+      statement_timeout_secs: 120
+    destination:
+      kind: postgres
+      url: postgres://sync_writer@warehouse.internal/analytics
+      password_file: /run/secrets/warehouse_writer
+    mode: incremental
+    on_invalid: dead_letter # record rejected rows and continue (default: fail and stop)
+    retry:
+      max_attempts: 8
+      initial_backoff_ms: 500
+      max_backoff_ms: 30000
+    streams:
+      - source: public.tickets
+        destination: support.tickets
+        cursor: updated_at
+        lookback_secs: 600 # re-read the last 10 minutes each run to catch late commits
+        soft_delete_column: deleted

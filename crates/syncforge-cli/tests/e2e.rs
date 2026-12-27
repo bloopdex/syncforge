@@ -574,3 +574,155 @@ fn postgres_to_sqlite_cross_engine() {
         .unwrap();
     assert_eq!(meta.as_deref(), Some("null"), "JSON null stays distinct from SQL NULL");
 }
+
+/// F8: the source changes while a full copy is in progress (here: between a crash and the resume). Changes ahead
+/// of the copy position are picked up by the resumed run; a change behind it is not (it was already copied) —
+/// reconcile names exactly that key, and the next run's new epoch converges.
+#[test]
+fn source_changes_during_a_full_copy_converge_by_the_next_run() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 1000);
+    let cfg = env.config(&(full_cfg("") + "        delete_missing: true\n"));
+    let o = syncforge(&cfg, &["run"], Some("after_apply:exit:4"));
+    assert_eq!(o.status.code(), Some(CRASH));
+    env.pg.exec(
+        "src",
+        "UPDATE orders SET total = -1 WHERE id = 50;   -- behind the copy position
+         UPDATE orders SET total = -2 WHERE id = 900;  -- ahead
+         DELETE FROM orders WHERE id IN (60, 950);
+         INSERT INTO orders (id, customer) VALUES (5000, 'late');",
+    );
+    ok(&syncforge(&cfg, &["run"], None));
+    let o = syncforge(&cfg, &["--json", "reconcile", "-p", "orders"], None);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let s = &v["streams"][0];
+    assert_eq!(
+        (
+            s["different"].as_u64(),
+            s["missing_in_destination"].as_u64(),
+            s["extra_in_destination"].as_u64()
+        ),
+        (Some(1), Some(0), Some(0)),
+        "{s}"
+    );
+    assert!(s["samples"].to_string().contains("[50]"), "{s}");
+    ok(&syncforge(&cfg, &["run"], None));
+    env.assert_equal("orders");
+}
+
+/// F10: the source schema changes in the middle of a run. The run stops with a schema error naming the problem,
+/// nothing is written, the checkpoint stays where it was, and once the destination is adapted the run resumes.
+#[test]
+fn schema_change_mid_run_stops_cleanly_and_resumes_after_the_fix() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 1000);
+    let cfg = env.config(&full_cfg(""));
+    let o = syncforge(&cfg, &["run"], Some("after_apply:exit:4"));
+    assert_eq!(o.status.code(), Some(CRASH));
+    env.pg
+        .exec("src", "ALTER TABLE orders ADD COLUMN region text DEFAULT 'eu'");
+    let before = env.digest("dst", "orders");
+    let o = syncforge(&cfg, &["--json", "run"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("region"), "{}", stderr(&o));
+    assert_eq!(env.digest("dst", "orders"), before, "nothing written");
+    env.pg.exec("dst", "ALTER TABLE orders ADD COLUMN region text");
+    let r = ok(&syncforge(&cfg, &["--json", "run"], None));
+    assert_eq!(
+        r[0]["stats"]["records_read"], 600,
+        "resumed at the preserved checkpoint"
+    );
+    // Rows copied before the change still lack `region`; the next full run rewrites them.
+    ok(&syncforge(&cfg, &["run"], None));
+    env.assert_equal("orders");
+}
+
+/// F11: a checkpoint in the destination that SyncForge cannot interpret is refused with a remedy, never guessed.
+#[test]
+fn malformed_destination_checkpoint_is_refused() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(&full_cfg(""));
+    ok(&syncforge(&cfg, &["run"], None));
+    for bad in [
+        r#"{"phase": "bogus"}"#,
+        r#"{"phase": "copy", "epoch": 2, "source": {"after": "not a key"}}"#,
+    ] {
+        env.pg
+            .exec("dst", &format!("UPDATE syncforge.checkpoints SET position = '{bad}'"));
+        let o = syncforge(&cfg, &["run"], None);
+        assert_eq!(o.status.code(), Some(1), "{bad}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("kind=state") && stderr(&o).contains("--resync"),
+            "{bad}: {}",
+            stderr(&o)
+        );
+    }
+    ok(&syncforge(&cfg, &["run", "--resync"], None));
+    env.assert_equal("orders");
+    // Incremental: an uninterpretable cursor is refused the same way (not sent to the database as a bad value).
+    let cfg = env.config(&incr_cfg(0));
+    ok(&syncforge(&cfg, &["run", "--resync"], None));
+    env.pg.exec(
+        "dst",
+        r#"UPDATE syncforge.checkpoints SET position = '{"cursor": "not a time", "key": null}'"#,
+    );
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("kind=state") && stderr(&o).contains("--resync"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+/// F12: the state store cannot be created (its directory is a file). The run fails before touching the destination.
+#[test]
+fn unusable_state_storage_fails_before_any_write() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 100);
+    std::fs::write(env.dir.path().join("blocker"), b"not a directory").unwrap();
+    let cfg = env.config(&full_cfg("").replace("version: 1\n", "version: 1\nstate: blocker/state.db\n"));
+    let o = syncforge(&cfg, &["run"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("state"), "{}", stderr(&o));
+    assert_eq!(env.pg.scalar_i64("dst", "SELECT count(*) FROM orders"), 0);
+}
+
+/// F15: a statement that exceeds `statement_timeout_secs` (the source table is locked by another session) is a
+/// timeout, retried with backoff, and the run completes once the lock is released.
+#[test]
+fn statement_timeouts_are_retried() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 300);
+    let cfg = env.config(
+        &full_cfg("")
+            .replace(
+                "source: { kind: postgres, url: \"SRC_URL\", tls: disable }",
+                "source: { kind: postgres, url: \"SRC_URL\", tls: disable, statement_timeout_secs: 1 }",
+            )
+            .replace(
+                "retry: { max_attempts: 4, initial_backoff_ms: 10, max_backoff_ms: 50 }",
+                "retry: { max_attempts: 10, initial_backoff_ms: 100, max_backoff_ms: 200 }",
+            ),
+    );
+    let mut locker = env.pg.client("src");
+    locker
+        .batch_execute("BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        locker.batch_execute("COMMIT").unwrap();
+    });
+    let o = syncforge(&cfg, &["--json", "run"], None);
+    release.join().unwrap();
+    let r = ok(&o);
+    assert!(r[0]["stats"]["retries"].as_u64().unwrap() >= 1, "{r}");
+    assert!(
+        stderr(&o).contains("timeout") || stderr(&o).contains("timed out"),
+        "{}",
+        stderr(&o)
+    );
+    env.assert_equal("orders");
+}

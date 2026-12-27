@@ -553,11 +553,18 @@ fn key_from_json(b: &StreamBinding, vals: &[serde_json::Value]) -> Result<Key> {
         .map(Key)
 }
 
+/// The error for a stored checkpoint that cannot be interpreted: never guessed around, always refused with the remedy.
+pub fn malformed_checkpoint(b: &StreamBinding, what: &str) -> Error {
+    Error::state(format!("malformed checkpoint {what} for {}", b.scope())).with_hint("run with --resync to start over")
+}
+
 /// Decodes a key stored by a connector in its position (`[v1, v2, …]`).
 pub fn key_from_position(b: &StreamBinding, v: Option<&serde_json::Value>) -> Result<Option<Key>> {
     match v {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Array(vals)) => key_from_json(b, vals).map(Some),
-        Some(_) => Err(Error::state(format!("malformed checkpoint key for {}", b.scope()))),
+        Some(serde_json::Value::Array(vals)) => key_from_json(b, vals)
+            .map(Some)
+            .map_err(|_| malformed_checkpoint(b, "key")),
+        Some(_) => Err(malformed_checkpoint(b, "key")),
     }
 }
