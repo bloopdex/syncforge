@@ -15,7 +15,7 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 | Version | Scope | Status |
 |---|---|---|
 | v1.0.0 | Core engine, canonical model, connector contract, PostgreSQL source+destination, SQLite destination, full + incremental modes, transactional checkpoints, retry/recovery, YAML config, CLI, history, reconciliation, logging, failpoint tests | **released 2026-12-27** (`v1.0.0` on `8823f85`; docs/release/1.0.0.md) |
-| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | in progress: CDC, schema-change detection, transforms, conflict detection, doctor, contract suite + SDK guide done; pre-release review findings D15–D19 fixed; release checklist next. HTTP destination **deferred** (not built; no measured demand, and it cannot be transactional, see research §risks) |
+| v2.0.0 | PostgreSQL CDC (pgoutput), transformation pipelines, conflict detection + policies, schema evolution policy, HTTP destination, connector contract test suite, doctor | **released** 2026-12-27 (tag on `8cbdf98`; docs/release/2.0.0.md). HTTP destination **deferred** (not built; no measured demand, and it cannot be transactional, see research §risks) |
 | v3.0.0 | Parallel streams + partitioned snapshots, bounded-channel backpressure, leases + fencing, metrics endpoint, server-side reconciliation digests, benchmarks | planned |
 | v4.0.0 | Bidirectional PG↔PG (origins + commit timestamps), conflict extensibility, management REST API, stable library API, config v2 + migration, packaging | planned |
 
@@ -31,6 +31,7 @@ Read this first when resuming. Update it at every milestone. Never record a resu
 - 2026-12-27: Conflicts CI green (run 52104426511). v2 slice 4 — `syncforge doctor` + `Source::diagnose` (PostgreSQL: cursor index, wal_level, REPLICATION, publication, slot lag/wal_status), checkpoint comparison; publication check shared with cdc_start.
 - 2026-12-27: Doctor CI green (run 52105211927). v2 slice 5 — destination contract suite + fixtures (PostgreSQL, SQLite), docs/sdk.md, examples/embed.rs. The suite found a contract ambiguity (row hashes keyed by stream scope), now documented. Independent pre-release review of v1.0.0..HEAD started.
 - 2026-12-27: Review found five defects (D15–D19), all fixed; R1–R3 covered by `unrepairable_changes_are_refused_until_resync`, each check mutation-tested (disabling it fails the test). P3 fixed: reconcile cloned every source row (+5–8% → +2–4% vs v1). Paired v1.0.0 vs HEAD benchmarks recorded (docs/benchmarks.md). Full suite: 87 passed.
+- 2026-12-27: **v2.0.0 released** — tag on `8cbdf98`, release run 52108328191, assets checksum-verified (docs/release/2.0.0.md). Next: decide v3.0.0 on measured need.
 
 ## Defects found (regression test for each, except where stated)
 | # | Found by | Defect | Fix | Regression test |
