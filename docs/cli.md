@@ -1,0 +1,91 @@
+# CLI reference
+
+```
+syncforge [--config FILE] [--json] [--log-format text|json] [--log-level debug|info|warn|error] <command>
+```
+
+| Global option | Default | Meaning |
+|---|---|---|
+| `-c, --config` | `syncforge.yaml` | Configuration file ([reference](configuration.md)) |
+| `--json` | off | Print command results as JSON on stdout (for scripts and monitoring) |
+| `--log-format` | `text` | Logs go to **stderr**, as text or JSON lines |
+| `--log-level` | `info` | Minimum log level |
+
+Results go to stdout and logs to stderr, so `syncforge --json run > report.json` captures only the report.
+
+## Commands
+
+### `validate`
+
+Parses and validates the configuration without connecting to anything or reading secrets. Exit 0 when valid,
+2 with every problem listed otherwise.
+
+### `run`
+
+```
+syncforge run [-p PIPELINE] [--resync] [--every DURATION]
+```
+
+Synchronizes one pipeline, or every pipeline in file order. The report shows each stream's counts: rows read,
+upserted, deleted, dead-lettered, batches, retries and recovered checkpoints.
+
+- `--resync` forgets the stream checkpoints (in the destination and in the state store) and starts from the
+  beginning. Use it after restoring or replacing a destination. SyncForge refuses to guess in that case.
+- `--every 5m` repeats the run with that pause (`s`, `m`, `h`) until the process is stopped. Errors in one round are
+  logged and the next round runs; `--resync` applies only to the first round.
+
+### `status`
+
+```
+syncforge status [-p PIPELINE]
+```
+
+Each stream's stored checkpoint and the latest run of each pipeline.
+
+### `history`
+
+```
+syncforge history [-p PIPELINE] [--limit 20]
+```
+
+Past runs: start time, status, duration, counts, and the error for failed runs. A run interrupted by a crash
+appears as `failed` with `abandoned: …` once the next run starts.
+
+### `reconcile`
+
+```
+syncforge reconcile [-p PIPELINE] [--stream DESTINATION_TABLE] [--page-size 5000] [--show 20]
+```
+
+Reads both sides in key order and compares every synchronized column of every row. For each stream it reports
+`matching`, `missing_in_destination`, `extra_in_destination` and `different`, with up to `--show` example keys per
+stream. Row values are never printed. It takes the pipeline's run lock, so it never races a run of the same
+pipeline. Counts (not keys) are saved to the state store. On a source that is being written to, rows changed after
+the last run show up as differences: run it right after a run, or read it as "what the next run will fix".
+
+### `dead-letters`
+
+```
+syncforge dead-letters [-p PIPELINE] [--limit 50]
+```
+
+Records rejected under `on_invalid: dead_letter`: run, stream, key and the reason.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success (`reconcile`: source and destination are equal) |
+| 1 | A run or command failed (connection, authentication, schema, invalid record, state…). See stderr |
+| 2 | The configuration is invalid |
+| 3 | `reconcile` found differences |
+| 4 | Another runner holds the pipeline's lock |
+
+With several pipelines, `run` continues past a failed pipeline and exits with the most recent failure code.
+
+## Environment
+
+| Variable | Purpose |
+|---|---|
+| The names in `password_env` | Database passwords |
+| `SYNCFORGE_FAILPOINT` | **Testing only.** Injects a crash or error at a named protocol step (see [testing](testing.md)). Never set it in production |

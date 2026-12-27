@@ -726,3 +726,55 @@ fn statement_timeouts_are_retried() {
     );
     env.assert_equal("orders");
 }
+
+/// The documented minimum privileges (docs/connectors.md) are enough: a source role with SELECT only, and a
+/// destination role with DML only on a pre-created bookkeeping table. Without that table, the error says what to do.
+#[test]
+fn least_privilege_roles_are_enough() {
+    let Some(env) = Env::new() else { return };
+    seed(&env, 200);
+    for (role, pw) in [("reader", "pw-reader"), ("writer", "pw-writer")] {
+        env.pg.add_password_user(role, pw);
+        env.pg.exec("postgres", &format!("ALTER ROLE {role} NOSUPERUSER"));
+    }
+    env.pg.exec("src", "GRANT SELECT ON orders TO reader");
+    env.pg
+        .exec("dst", "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO writer");
+    let cfg_text = full_cfg("")
+        .replace(
+            "\"SRC_URL\", tls: disable",
+            "\"SRC_URL\", tls: disable, password_env: SF_PW_R",
+        )
+        .replace(
+            "\"DST_URL\", tls: disable",
+            "\"DST_URL\", tls: disable, password_env: SF_PW_W",
+        )
+        .replace("SRC_URL", &env.pg.url("src").replace("postgres@", "reader@"))
+        .replace("DST_URL", &env.pg.url("dst").replace("postgres@", "writer@"));
+    let cfg = env.config(&cfg_text);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_syncforge"))
+            .arg("--config")
+            .arg(&cfg)
+            .arg("run")
+            .env("SF_PW_R", "pw-reader")
+            .env("SF_PW_W", "pw-writer")
+            .env_remove("SYNCFORGE_FAILPOINT")
+            .output()
+            .unwrap()
+    };
+    let o = run();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("syncforge.checkpoints"), "{}", stderr(&o));
+    env.pg.exec(
+        "dst",
+        "CREATE SCHEMA syncforge;
+         CREATE TABLE syncforge.checkpoints (pipeline text NOT NULL, scope text NOT NULL, position jsonb NOT NULL,
+             updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (pipeline, scope));
+         GRANT USAGE ON SCHEMA syncforge TO writer;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON syncforge.checkpoints TO writer;",
+    );
+    let o = run();
+    assert!(o.status.success(), "{}", stderr(&o));
+    env.assert_equal("orders");
+}

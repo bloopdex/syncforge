@@ -149,7 +149,26 @@ impl Destination for PgDestination {
     }
 
     fn prepare(&mut self, _pipeline: &str, bindings: &[StreamBinding]) -> Result<()> {
-        self.with_client(|c, ctx| c.batch_execute(BOOKKEEPING).map_err(|e| pg_error(e, ctx)))?;
+        // CREATE … IF NOT EXISTS still demands CREATE privilege, so a pre-created table must not be "created" again.
+        self.with_client(|c, ctx| {
+            let exists: bool = c
+                .query_one("SELECT to_regclass('syncforge.checkpoints') IS NOT NULL", &[])
+                .map_err(|e| pg_error(e, ctx))?
+                .get(0);
+            if exists {
+                return Ok(());
+            }
+            c.batch_execute(BOOKKEEPING).map_err(|e| {
+                let e = pg_error(e, ctx);
+                match e.kind {
+                    ErrorKind::Auth => e.with_hint(
+                        "this role cannot create the bookkeeping table syncforge.checkpoints; grant CREATE on the \
+                         database once, or have an administrator create it (docs/connectors.md)",
+                    ),
+                    _ => e,
+                }
+            })
+        })?;
         for b in bindings {
             let info = self.with_client(|c, ctx| catalog::describe(c, &b.config.destination, ctx))?;
             let at = format!("destination table {}", info.qualified);
