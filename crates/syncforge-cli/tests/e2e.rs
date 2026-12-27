@@ -131,7 +131,7 @@ fn full_sync_converges_reconciles_and_is_idempotent() {
     assert_eq!(r[0]["status"], "succeeded");
     assert_eq!(r[0]["stats"]["upserted"], 2500);
     env.assert_equal("orders");
-    let rec = ok(&syncforge(&cfg, &["--json", "reconcile", "-p", "orders"], None));
+    let rec = ok(&syncforge(&cfg, &["--json", "reconcile"], None));
     assert_eq!(rec["consistent"], true);
     assert_eq!(rec["streams"][0]["matching"], 2500);
     // A second full run rewrites nothing (identical rows are skipped).

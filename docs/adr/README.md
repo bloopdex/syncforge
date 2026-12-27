@@ -1,0 +1,14 @@
+# Architecture decision records
+
+| ADR | Decision |
+|---|---|
+| [001](001-rust-synchronous-single-binary.md) | Rust, synchronous code, one static binary |
+| [002](002-checkpoint-in-the-destination-transaction.md) | The checkpoint commits with the data, in the destination |
+| [003](003-canonical-model-lossless-or-refuse.md) | A lossless canonical model: convert exactly or refuse |
+| [004](004-no-ddl-on-user-tables.md) | No DDL on user tables |
+| [005](005-ordered-reads-bytewise-keys-server-side-cursors.md) | Bytewise key order, read through server-side cursors |
+| [006](006-run-exclusion-with-destination-native-locks.md) | One runner per pipeline, enforced by destination-native locks |
+| [007](007-v1-scope-one-way-state-sync.md) | v1 is one-way state synchronization; reconciliation is a full ordered comparison |
+
+Format: context (with the alternatives considered), decision, consequences. New decisions get the next number;
+superseded ones stay and are marked.

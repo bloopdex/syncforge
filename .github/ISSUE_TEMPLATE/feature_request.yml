@@ -1,0 +1,20 @@
+name: Feature request
+description: A capability SyncForge does not have yet
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to keep in sync, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+  - type: textarea
+    id: guarantees
+    attributes:
+      label: Guarantees
+      description: What should happen on a crash, a retry, or invalid data with this feature?

@@ -473,6 +473,17 @@ impl Config {
             Error::config(format!("no pipeline named '{name}' (configured: {})", names.join(", ")))
         })
     }
+
+    /// The named pipeline, or the only one when no name is given.
+    pub fn pipeline_or_only(&self, name: Option<&str>) -> Result<&PipelineConfig> {
+        match (name, self.pipelines.as_slice()) {
+            (Some(n), _) => self.pipeline(n),
+            (None, [only]) => Ok(only),
+            (None, _) => Err(Error::config(
+                "several pipelines are configured; choose one with --pipeline",
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +515,15 @@ pipelines:
         assert_eq!(p.streams[0].lookback, None);
         assert_eq!(p.destination.path.as_deref(), Some(Path::new("/base/out.db")));
         assert_eq!(c.state, Path::new("/base/.syncforge/state.db"));
+    }
+
+    #[test]
+    fn pipeline_may_be_omitted_only_when_there_is_one() {
+        let mut c = parse_str(OK).unwrap();
+        assert_eq!(c.pipeline_or_only(None).unwrap().name, c.pipelines[0].name);
+        c.pipelines.push(c.pipelines[0].clone());
+        assert_eq!(c.pipeline_or_only(None).unwrap_err().kind, crate::ErrorKind::Config);
+        assert!(c.pipeline_or_only(Some("nope")).is_err());
     }
 
     #[test]

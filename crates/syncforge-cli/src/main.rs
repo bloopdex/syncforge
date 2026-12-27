@@ -82,8 +82,9 @@ enum Command {
     },
     /// Compare source and destination contents and report differences with their keys.
     Reconcile {
+        /// Pipeline name; may be omitted when the file defines only one.
         #[arg(short, long)]
-        pipeline: String,
+        pipeline: Option<String>,
         /// Only this stream (destination name).
         #[arg(long)]
         stream: Option<String>,
@@ -96,8 +97,9 @@ enum Command {
     },
     /// List records rejected under `on_invalid: dead_letter`.
     DeadLetters {
+        /// Pipeline name; may be omitted when the file defines only one.
         #[arg(short, long)]
-        pipeline: String,
+        pipeline: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
@@ -285,16 +287,20 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
             print(cli, &json!(runs.iter().map(run_json).collect::<Vec<_>>()), || {
                 runs.iter()
                     .map(|r| {
+                        let n = |k: &str| r.stats[k].as_u64().unwrap_or(0);
                         format!(
-                            "#{:<5} {:<20} {:<11} {:<9} {} → {}  {}  {}\n",
+                            "#{:<5} {:<20} {:<11} {:<9} {} → {}  read {}, upserted {}, deleted {}, dead-lettered {}{}\n",
                             r.id,
                             r.pipeline,
                             r.mode,
                             r.status,
                             r.started_at,
                             r.finished_at.as_deref().unwrap_or("-"),
-                            r.stats,
-                            r.error.as_deref().unwrap_or("")
+                            n("records_read"),
+                            n("upserted"),
+                            n("deleted"),
+                            n("dead_lettered"),
+                            r.error.as_deref().map(|e| format!("\n       error: {e}")).unwrap_or_default()
                         )
                     })
                     .collect()
@@ -309,16 +315,16 @@ fn execute(cli: &Cli, log: &Logger) -> Result<ExitCode> {
         } => reconcile(
             cli,
             &cfg,
-            cfg.pipeline(pipeline)?,
+            cfg.pipeline_or_only(pipeline.as_deref())?,
             stream.as_deref(),
             *page_size,
             *show,
             log,
         ),
         Command::DeadLetters { pipeline, limit } => {
-            cfg.pipeline(pipeline)?;
+            let p = cfg.pipeline_or_only(pipeline.as_deref())?;
             let state = SqliteState::open(&cfg.state)?;
-            let rows = state.dead_letters(pipeline, *limit)?;
+            let rows = state.dead_letters(&p.name, *limit)?;
             let v = json!(
                 rows.iter()
                     .map(|r| json!({"id": r.id, "run": r.run, "stream": r.stream,

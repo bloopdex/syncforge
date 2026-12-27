@@ -1,0 +1,40 @@
+name: Bug report
+description: Something behaves differently from the documentation
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste real credentials, connection strings with passwords, or production data.** Use synthetic data.
+        Security problems (including silent data loss or corruption): report privately, see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: SyncForge version
+      description: Output of `syncforge --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, source and destination databases with versions
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration (redacted)
+      render: yaml
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Include the command, its exit code, and the relevant stderr lines (`--log-format json` helps).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Minimal tables and synthetic rows that show the problem.

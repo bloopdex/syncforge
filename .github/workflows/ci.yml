@@ -1,0 +1,111 @@
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="$(ls -d "/c/Program Files/PostgreSQL/"*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
+          else
+            bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$bin" >> "$GITHUB_ENV"
+          fi
+          "$bin/postgres" --version# SyncForge CI.
+#   test:         fmt, clippy (warnings denied) and every test on Linux and Windows, against the runner's
+#                 preinstalled PostgreSQL. SYNCFORGE_REQUIRE_PG=1 turns a missing PostgreSQL into a failure, so a
+#                 database test can never be skipped and still pass.
+#   msrv:         the declared minimum Rust version (rust-version in Cargo.toml) still builds everything.
+#   musl:         the static Linux release build works (bundled SQLite and ring built with musl-gcc).
+#   supply-chain: cargo deny (RustSec advisories, licenses, sources).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SYNCFORGE_REQUIRE_PG: '1'
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate PostgreSQL server binaries
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="$(ls -d "/c/Program Files/PostgreSQL/"*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
+          else
+            bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
+            echo "SYNCFORGE_PG_BIN=$bin" >> "$GITHUB_ENV"
+          fi
+          "$bin/postgres" --version
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy (warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (every database test must execute)
+        run: cargo test --workspace --no-fail-fast
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the declared rust-version
+        run: |
+          msrv="$(grep '^rust-version' Cargo.toml | cut -d'"' -f2)"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build every target with the MSRV
+        run: cargo "+$MSRV" check --workspace --all-targets --locked
+
+  musl:
+    name: static Linux build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build (release, musl)
+        run: cargo build --release --locked -p syncforge-cli --target x86_64-unknown-linux-musl
+      - name: Smoke
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/syncforge
+          file "$bin"
+          "$bin" --version
+          for f in examples/*.yaml; do "$bin" validate --config "$f"; done
+
+  supply-chain:
+    name: supply chain (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo deny
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check
